@@ -16,7 +16,7 @@ set -a
 source "$ENV_FILE"
 set +a
 
-COMPOSE="docker compose -f ${ROOT_DIR}/ops/compose.yml --env-file ${ENV_FILE}"
+COMPOSE="docker compose -p email -f ${ROOT_DIR}/ops/compose.yml --env-file ${ENV_FILE}"
 
 $COMPOSE exec -T db psql -U email_owner -d email -v ON_ERROR_STOP=1 <<'SQL'
 CREATE TABLE IF NOT EXISTS public.schema_migrations (
@@ -42,7 +42,8 @@ done
 
 # Ensure email_app role can login with EMAIL_DB_APP_PASSWORD
 $COMPOSE exec -T db psql -U email_owner -d email -v ON_ERROR_STOP=1 \
-  -v app_pass="${EMAIL_DB_APP_PASSWORD}" \
-  -c "ALTER ROLE email_app WITH LOGIN PASSWORD :'app_pass';"
+  -v app_pass="${EMAIL_DB_APP_PASSWORD}" <<'SQL'
+ALTER ROLE email_app WITH LOGIN PASSWORD :'app_pass';
+SQL
 
 echo "Migrations complete."
