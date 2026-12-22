@@ -1,0 +1,49 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: email
+      POSTGRES_USER: email_owner
+      POSTGRES_PASSWORD: ${EMAIL_DB_PASSWORD:?}
+    volumes:
+      - /mnt/cache/appdata/email/pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U email_owner -d email"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  app:
+    image: ghcr.io/OWNER/email:main
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      APP_SLUG: email
+      APP_NAME: "Email"
+      APP_PUBLIC_ORIGIN: ${EMAIL_APP_URL:?}
+      APP_SESSION_KEY: ${EMAIL_SESSION_SECRET:?}
+      GOOGLE_CLIENT_ID: ${EMAIL_GOOGLE_CLIENT_ID:?}
+      GOOGLE_CLIENT_SECRET: ${EMAIL_GOOGLE_CLIENT_SECRET:?}
+      AUTH_ALLOWED_EMAILS: ${EMAIL_AUTH_ALLOWED_EMAILS:?}
+      AUTH_ADMIN_EMAILS: ${EMAIL_AUTH_ADMIN_EMAILS:?}
+      AUTH_SESSION_DAYS: ${EMAIL_AUTH_SESSION_DAYS:-60}
+      DATABASE_URL: postgres://email_app:${EMAIL_DB_APP_PASSWORD:?}@db:5432/email?sslmode=disable
+      GEMINI_API_KEY: ${EMAIL_GEMINI_API_KEY:-}
+      MEDIA_DIR: /data/media
+    volumes:
+      - /mnt/main/data/email:/data/media
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    depends_on:
+      - app
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${EMAIL_CLOUDFLARE_TUNNEL_TOKEN:?}
