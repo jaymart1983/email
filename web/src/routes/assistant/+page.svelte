@@ -1,4 +1,185 @@
-<main>
-  <h1>AI Assistant</h1>
-  <p>Wire <code>AiThreadPanel</code> from <code>@mwap/ui</code> here for split-view streaming threads &amp; Confirm/Deny approvals.</p>
-</main>
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { apiFetch } from '$lib/api';
+  import type { User } from '$lib/types';
+  import SignInView from '$lib/components/SignInView.svelte';
+
+  interface AiThread {
+    id: string;
+    title: string;
+    updated_at: string;
+  }
+  interface AiMessage {
+    id: string;
+    role: string;
+    content: string;
+    created_at: string;
+  }
+
+  let loading = $state(true);
+  let user = $state<User | null>(null);
+  let threads = $state<AiThread[]>([]);
+  let activeId = $state('');
+  let messages = $state<AiMessage[]>([]);
+  let prompt = $state('');
+  let sending = $state(false);
+
+  async function init() {
+    loading = true;
+    try {
+      const me = await apiFetch<{ authenticated: boolean; user?: User }>('/api/me');
+      if (!me.authenticated || !me.user) {
+        user = null;
+        return;
+      }
+      user = me.user;
+      const list = await apiFetch<{ threads: AiThread[] }>('/api/threads');
+      threads = list.threads || [];
+      if (threads.length > 0) {
+        await openThread(threads[0].id);
+      }
+    } catch {
+      user = null;
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function createThread() {
+    const t = await apiFetch<AiThread>('/api/threads', {
+      method: 'POST',
+      body: JSON.stringify({ title: 'Email Assistant' })
+    });
+    threads = [t, ...threads];
+    activeId = t.id;
+    messages = [];
+  }
+
+  async function openThread(id: string) {
+    activeId = id;
+    const res = await apiFetch<{ messages: AiMessage[] }>(`/api/threads/${id}`);
+    messages = res.messages || [];
+  }
+
+  async function sendTurn(e: SubmitEvent) {
+    e.preventDefault();
+    if (!prompt.trim()) return;
+    if (!activeId) await createThread();
+    sending = true;
+    const text = prompt.trim();
+    prompt = '';
+    try {
+      await apiFetch(`/api/threads/${activeId}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({ content: text })
+      });
+      await openThread(activeId);
+    } finally {
+      sending = false;
+    }
+  }
+
+  onMount(init);
+</script>
+
+{#if loading}
+  <main class="ai-shell"><p>Loading AI Assistant…</p></main>
+{:else if !user}
+  <SignInView onSignedIn={init} />
+{:else}
+  <div class="ai-shell">
+    <header class="ai-head">
+      <a class="btn" href="/">← Back to Inbox</a>
+      <h1>✨ Email AI Assistant</h1>
+      <button type="button" class="btn btn-primary" onclick={createThread}>+ New chat</button>
+    </header>
+
+    <div class="ai-grid">
+      <aside class="card ai-list">
+        {#each threads as t (t.id)}
+          <button type="button" class="nav-item" class:active={activeId === t.id} onclick={() => openThread(t.id)}>
+            {t.title}
+          </button>
+        {/each}
+      </aside>
+
+      <main class="card ai-chat">
+        <div class="ai-msgs">
+          {#if messages.length === 0}
+            <p class="muted">Ask me to draft an email, polish a reply, or organize your household inbox.</p>
+          {:else}
+            {#each messages as m (m.id)}
+              <div class={`bubble ${m.role}`}>
+                <strong>{m.role === 'user' ? 'You' : 'Assistant'}</strong>
+                <p>{m.content}</p>
+              </div>
+            {/each}
+          {/if}
+        </div>
+        <form class="ai-input-row" onsubmit={sendTurn}>
+          <input class="input" type="text" bind:value={prompt} placeholder="Draft a polite reply declining…" />
+          <button type="submit" class="btn btn-primary" disabled={sending || !prompt.trim()}>
+            {sending ? 'Thinking…' : 'Send'}
+          </button>
+        </form>
+      </main>
+    </div>
+  </div>
+{/if}
+
+<style>
+  .ai-shell {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 20px 18px;
+  }
+  .ai-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .ai-head h1 { margin: 0; font-size: 1.35rem; margin-right: auto; }
+  .ai-grid {
+    display: grid;
+    grid-template-columns: 240px 1fr;
+    gap: 14px;
+    min-height: 70dvh;
+  }
+  .ai-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .ai-chat {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .ai-msgs {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow-y: auto;
+  }
+  .bubble {
+    padding: 10px 14px;
+    border-radius: var(--r-md);
+    background: var(--surface-subtle);
+  }
+  .bubble.user {
+    background: var(--accent-soft);
+    align-self: flex-end;
+    max-width: 82%;
+  }
+  .bubble p { margin: 4px 0 0; white-space: pre-wrap; }
+  .ai-input-row {
+    display: flex;
+    gap: 8px;
+  }
+  .muted { color: var(--text-muted); }
+  @media (max-width: 780px) {
+    .ai-grid { grid-template-columns: 1fr; }
+  }
+</style>

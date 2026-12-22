@@ -4,42 +4,48 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#1d4ed8" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Email" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/icon-192.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
     <script>
       (function () {
         try {
           var s = localStorage.getItem('color-scheme');
           var m = document.querySelector('meta[name="color-scheme"]');
           if (m) m.content = s === 'light' || s === 'dark' ? s : 'light dark';
-          var a = localStorage.getItem('mwap-accent');
-          if (a && /^(teal|blue|violet|emerald|amber|rose)$/.test(a)) document.documentElement.dataset.accent = a;
+          var a = localStorage.getItem('mwap-accent') || 'blue';
+          if (/^(teal|blue|violet|emerald|amber|rose)$/.test(a)) document.documentElement.dataset.accent = a;
         } catch (_) {}
       })();
     </script>
-    <link rel="manifest" href="/manifest.webmanifest" />
     <title>Email</title>
     
-		<link rel="modulepreload" href="/_app/immutable/entry/start.B-CSDrS0.js">
-		<link rel="modulepreload" href="/_app/immutable/chunks/CJXfrcsc.js">
-		<link rel="modulepreload" href="/_app/immutable/chunks/RqByd200.js">
-		<link rel="modulepreload" href="/_app/immutable/chunks/BiRXZeb2.js">
-		<link rel="modulepreload" href="/_app/immutable/entry/app.DcgMsrNv.js">
-		<link rel="modulepreload" href="/_app/immutable/chunks/CrR9L6RJ.js">
-		<link rel="modulepreload" href="/_app/immutable/chunks/DqocVval.js">
-		<link rel="modulepreload" href="/_app/immutable/chunks/D72qKxYO.js">
+		<link rel="modulepreload" href="/_app/immutable/entry/start.B_e9ZILn.js">
+		<link rel="modulepreload" href="/_app/immutable/chunks/BiH9e5nT.js">
+		<link rel="modulepreload" href="/_app/immutable/chunks/CglhhnT2.js">
+		<link rel="modulepreload" href="/_app/immutable/entry/app.CmpLh1i1.js">
+		<link rel="modulepreload" href="/_app/immutable/chunks/eC0P3xUb.js">
+		<link rel="modulepreload" href="/_app/immutable/chunks/pP_Sv207.js">
+		<link rel="modulepreload" href="/_app/immutable/chunks/BKu7jSOU.js">
+		<link rel="modulepreload" href="/_app/immutable/chunks/Bydyhi_9.js">
   </head>
   <body>
     <div style="display: contents">
 			<script>
 				{
-					__sveltekit_q2mkpe = {
+					__sveltekit_ju1hix = {
 						base: ""
 					};
 
 					const element = document.currentScript.parentElement;
 
 					Promise.all([
-						import("/_app/immutable/entry/start.B-CSDrS0.js"),
-						import("/_app/immutable/entry/app.DcgMsrNv.js")
+						import("/_app/immutable/entry/start.B_e9ZILn.js"),
+						import("/_app/immutable/entry/app.CmpLh1i1.js")
 					]).then(([kit, app]) => {
 						kit.start(app, element);
 					});

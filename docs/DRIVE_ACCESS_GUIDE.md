@@ -1,36 +1,52 @@
 # Email — Access & Operations Guide
 
-*(Upload/update this document in the app's Google Drive folder for easy review — NEVER paste actual secret values here.)*
+*(Upload/update a domain-bound copy of this document in the app's Google Drive folder — NEVER paste actual secret values here.)*
 
 ## 1. Live URLs & Deployment Target
-- **Active Deployment Target:** *(Unraid / Cloudflare Containers / Cloud Run / Local Docker-Podman)*
-- **Production UI:** `https://email.<domain>`
-- **Preview UI:** `https://email-preview.<domain>`
+- **Active Deployment Target:** Unraid (Compose + dedicated `cloudflared` sidecar, zero host ports) — also portable to Cloudflare Containers, Cloud Run / ECS, or local Docker/Podman
+- **Production UI & PWA:** `https://email.<domain>`
 - **MCP Endpoint:** `https://email.<domain>/mcp`
+- **Telnyx Inbound & Delivery Webhook:** `https://email.<domain>/webhooks/comms/email`
 - **Health Check:** `https://email.<domain>/healthz`
 - **Local Dev (Docker/Podman):** `http://127.0.0.1:8080` (`./ops/local-up.sh` or `./ops/local-up.ps1`)
 
-## 2. UI Routes & Access
+## 2. UI Routes & Capabilities
 | Route | Purpose |
 |---|---|
-| `/` | Main Email workspace |
-| `/assistant` | AI Threads & Confirm/Deny action approvals |
-| `/settings` | Theme picker, Connected AI & MCP Clients, Personal Access Tokens |
+| `/` | Gmail-style inbox workspace (threads, labels, stars, snooze, undo-send, attachments, split reader, AI summary & smart drafts, keyboard shortcuts `?`, live SSE) |
+| `/assistant` | Conversational AI email assistant (`pkg/aithread`) |
+| `/settings` | Personal & shared `@<domain>` mailboxes, catch-all toggle, filter rules, Light/Dark/Accent themes, Undo-Send delay, PWA Web Push notifications, Connected AI & MCP Clients, PATs |
 
-## 3. Google Cloud OAuth Checklist
+## 3. Mobile & Desktop PWA Installation
+- **iOS Safari:** Open `https://email.<domain>` → Share → **Add to Home Screen**.
+- **Android Chrome / Desktop Chrome & Edge:** Open `https://email.<domain>` → click **Install App** in the address bar.
+- Enable **Push Notifications** under `/settings` → **Appearance, Undo-Send & PWA Push**.
+
+## 4. Google Cloud OAuth Checklist
 - Authorized Redirect URI (Prod): `https://email.<domain>/auth/google/callback`
 - Authorized Redirect URI (Preview): `https://email-preview.<domain>/auth/google/callback`
 
-## 4. Edge / Cloudflare Checklist
-- **Unraid Tunnel:** `email.<domain>` → `http://app:8080`; cache bypass on `/mcp`, `/auth/*`, `/authorize`, `/token`, `/register`, `/.well-known/*`, `/api/*`; Cloudflare Access **OFF** on `/mcp` & `/.well-known/*`.
-- **Cloudflare Containers:** Deployed from `ops/cloudflare/` via `wrangler deploy` (`instance_type: lite`, `sleepAfter: 10m`, external Postgres + R2 `MEDIA_BACKEND=s3`).
+## 5. Cloudflare Tunnel & Telnyx Email Checklist
+- **Cloudflare Tunnel:** `email.<domain>` → `http://app:8080` (catch-all `http_status:404`).
+- **Cache Bypass:** `/mcp`, `/auth/*`, `/authorize`, `/token`, `/register`, `/revoke`, `/.well-known/*`, `/api/*`, `/webhooks/*`.
+- **Cloudflare Access:** OFF on `/mcp`, `/.well-known/*`, and `/webhooks/*`.
+- **Telnyx Email Domain (`<domain>`):** Ownership TXT, DKIM TXT (`telnyx1._domainkey`), MX (`10 mx.telnyx.com`), SPF (`v=spf1 include:spf.telnyx.com ~all`), DMARC (`_dmarc`), inbound catch-all enabled, domain webhook subscribed to `https://email.<domain>/webhooks/comms/email`.
 
-## 5. Required Environment Variables (Names Only — Never Paste Values)
+## 6. Required Environment Variables (Names Only — Never Paste Values)
 - `EMAIL_APP_URL` (`APP_PUBLIC_ORIGIN`)
+- `EMAIL_DOMAIN`
 - `EMAIL_SESSION_SECRET` (`APP_SESSION_KEY`)
 - `EMAIL_GOOGLE_CLIENT_ID` / `EMAIL_GOOGLE_CLIENT_SECRET`
 - `EMAIL_AUTH_ALLOWED_EMAILS` / `EMAIL_AUTH_ADMIN_EMAILS`
-- `DATABASE_URL` (local Postgres on Unraid/Docker-Podman, or Neon/Supabase/RDS for cloud)
-- `EMAIL_CLOUDFLARE_TUNNEL_TOKEN` *(Unraid only)*
-- `MEDIA_BACKEND` (`local` on Unraid/Docker-Podman; `s3` + `S3_ENDPOINT`/`S3_BUCKET`/`S3_ACCESS_KEY_ID`/`S3_SECRET_ACCESS_KEY` for R2/S3 in cloud)
-- `JOB_CRON_SECRET` & `JOBS_DISABLE_INTERNAL_SCHEDULER=1` *(scale-to-zero cloud cron triggers)*
+- `EMAIL_DB_PASSWORD` / `EMAIL_DB_APP_PASSWORD`
+- `EMAIL_CLOUDFLARE_TUNNEL_TOKEN`
+- `EMAIL_TELNYX_API_KEY` / `EMAIL_TELNYX_PUBLIC_KEY` / `EMAIL_TELNYX_DOMAIN_ID`
+- `EMAIL_GEMINI_API_KEY` / `EMAIL_GEMINI_MODEL`
+- `EMAIL_VAPID_PUBLIC_KEY` / `EMAIL_VAPID_PRIVATE_KEY` / `EMAIL_VAPID_SUBJECT`
+
+## 7. Unraid Deployment & Backup Paths
+- **Compose & Source:** `/mnt/user/appdata/email/src/ops/compose.yml`
+- **Host Secrets (`chmod 600`):** `/mnt/user/appdata/email/env/email.env`
+- **PostgreSQL NVMe Data:** `/mnt/cache/appdata/email/pgdata`
+- **Attachments SSD Storage:** `/mnt/main/data/email`
+- **30-Day Backups:** `/mnt/main/backups/email`

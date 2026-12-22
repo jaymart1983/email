@@ -15,7 +15,10 @@ services:
       retries: 5
 
   app:
-    image: ghcr.io/OWNER/email:main
+    image: ${EMAIL_APP_IMAGE:-email-app:local}
+    build:
+      context: ..
+      dockerfile: Dockerfile
     restart: unless-stopped
     depends_on:
       db:
@@ -34,10 +37,22 @@ services:
       AUTH_ADMIN_EMAILS: ${EMAIL_AUTH_ADMIN_EMAILS:?}
       AUTH_SESSION_DAYS: ${EMAIL_AUTH_SESSION_DAYS:-60}
       DATABASE_URL: postgres://email_app:${EMAIL_DB_APP_PASSWORD:?}@db:5432/email?sslmode=disable
+      EMAIL_DOMAIN: ${EMAIL_DOMAIN:?}
+      COMMS_EMAIL_PROVIDER: telnyx
+      TELNYX_API_KEY: ${EMAIL_TELNYX_API_KEY:?}
+      TELNYX_PUBLIC_KEY: ${EMAIL_TELNYX_PUBLIC_KEY:-}
+      TELNYX_DOMAIN_ID: ${EMAIL_TELNYX_DOMAIN_ID:-}
       GEMINI_API_KEY: ${EMAIL_GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${EMAIL_GEMINI_MODEL:-gemini-2.5-flash}
+      VAPID_PUBLIC_KEY: ${EMAIL_VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${EMAIL_VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${EMAIL_VAPID_SUBJECT:-}
       MEDIA_DIR: /data/media
     volumes:
       - /mnt/main/data/email:/data/media
+    healthcheck:
+      test: ["CMD", "/app", "--version"]
+      disable: true
 
   cloudflared:
     image: cloudflare/cloudflared:latest

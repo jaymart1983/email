@@ -1,17 +1,50 @@
 package domain
 
 import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/jaymart1983/modular-web-app-platform/pkg/auth"
 	"github.com/jaymart1983/modular-web-app-platform/pkg/config"
 	"github.com/jaymart1983/modular-web-app-platform/pkg/mcp"
 )
 
-func TestSummaryRequiresAuth(t *testing.T) {
+type mockTransport struct {
+	mu   sync.Mutex
+	sent []OutboundMailRequest
+}
+
+func (m *mockTransport) Name() string { return "mock" }
+func (m *mockTransport) Send(_ context.Context, req OutboundMailRequest) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sent = append(m.sent, req)
+	return "tx_" + strconv.Itoa(len(m.sent)), nil
+}
+func (m *mockTransport) CreateInbox(_ context.Context, _, _ string) (string, error) { return "", nil }
+func (m *mockTransport) FetchSafeURL(_ context.Context, _ string, _ int64) ([]byte, string, error) {
+	return nil, "", nil
+}
+
+func setupTestEnv(t *testing.T) (*http.ServeMux, *Service, *mockTransport, *auth.User, string, ed25519.PrivateKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+
 	cfg, err := config.Load(func(k string) (string, bool) {
 		m := map[string]string{
 			"APP_SLUG":          "email",
@@ -19,6 +52,7 @@ func TestSummaryRequiresAuth(t *testing.T) {
 			"APP_PUBLIC_ORIGIN": "http://127.0.0.1:8080",
 			"APP_SESSION_KEY":   strings.Repeat("k", 32),
 			"AUTH_DEV_LOGIN":    "1",
+			"TELNYX_PUBLIC_KEY": pubB64,
 		}
 		v, ok := m[k]
 		return v, ok
@@ -29,12 +63,214 @@ func TestSummaryRequiresAuth(t *testing.T) {
 	authStore := auth.NewMemoryStore()
 	authSvc := auth.NewService(cfg, authStore, nil)
 	mcpSrv := mcp.NewServer(cfg, mcp.NewMemoryStore(), authSvc, authStore)
+	mt := &mockTransport{}
+	svc := NewService(Options{
+		EmailDomain: "example.test",
+		Store:       NewMemoryStore(),
+		Transport:   mt,
+	})
 	mux := http.NewServeMux()
-	Register(mux, authSvc, mcpSrv)
+	authSvc.RegisterRoutes(mux)
+	mcpSrv.RegisterRoutes(mux)
+	Register(mux, authSvc, authStore, mcpSrv, svc, pubB64, true)
 
+	user, err := authStore.UpsertUser(context.Background(), &auth.User{
+		GoogleSub:   "sub-1",
+		Email:       "alice@gmail.com",
+		DisplayName: "Alice Martin",
+		Role:        "admin",
+		Active:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mux, svc, mt, user, pubB64, priv
+}
+
+func TestBootstrapRequiresAuth(t *testing.T) {
+	mux, _, _, _, _, _ := setupTestEnv(t)
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/email/summary", nil))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/mail/bootstrap", nil))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 unauthenticated, got %d", rec.Code)
+	}
+}
+
+func TestHTMLSanitizerStripsXSSAndBlocksRemoteImages(t *testing.T) {
+	raw := `<p>Hello</p><script>alert(1)</script><img src="https://tracker.evil/pixel.png" onerror="alert(2)"><a href="javascript:alert(3)">bad</a><a href="https://example.com">good</a>`
+	san, hasRemote := SanitizeEmailHTML(raw, false)
+	if !hasRemote {
+		t.Fatal("expected remote image detection")
+	}
+	if strings.Contains(san, "<script") || strings.Contains(san, "onerror=") || strings.Contains(san, "javascript:") {
+		t.Fatalf("sanitizer left dangerous markup: %s", san)
+	}
+	if !strings.Contains(san, `data-blocked-src="https://tracker.evil/pixel.png"`) {
+		t.Fatalf("expected remote image src to be blocked, got: %s", san)
+	}
+	if !strings.Contains(san, `target="_blank"`) || !strings.Contains(san, `rel="noopener noreferrer"`) {
+		t.Fatalf("expected safe external link attributes, got: %s", san)
+	}
+}
+
+func TestTelnyxInboundWebhookVerificationThreadingAndRules(t *testing.T) {
+	mux, svc, _, user, _, priv := setupTestEnv(t)
+	ctx := context.Background()
+
+	// Provision default mailbox alice@example.test
+	mbs, err := svc.EnsureUserMailbox(ctx, user)
+	if err != nil || len(mbs) != 1 || mbs[0].Address != "alice@example.test" {
+		t.Fatalf("unexpected mailboxes: %+v err=%v", mbs, err)
+	}
+
+	// Create a label and filter rule for receipts
+	lbl, err := svc.store.CreateLabel(ctx, &Label{OwnerUserID: user.ID, Name: "Receipts", Color: "#047857"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.store.CreateFilterRule(ctx, &FilterRule{
+		OwnerUserID:   user.ID,
+		Name:          "Tag invoices",
+		MatchSubject:  "Invoice",
+		ActionLabelID: lbl.ID,
+		ActionStar:    true,
+		Enabled:       true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Signed inbound email webhook
+	payload := map[string]any{
+		"data": map[string]any{
+			"event_type": "email.received",
+			"payload": map[string]any{
+				"id":                "in-1",
+				"message_id_header": "<msg-1@vendor.test>",
+				"from":              map[string]string{"email": "billing@vendor.test", "name": "Vendor Billing"},
+				"to":                []map[string]string{{"email": "alice@example.test"}},
+				"subject":           "Invoice #1042",
+				"text_body":         "Your invoice is ready.",
+			},
+		},
+	}
+	raw, _ := json.Marshal(payload)
+	ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+	sig := ed25519.Sign(priv, append([]byte(ts+"|"), raw...))
+
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/comms/email", bytes.NewReader(raw))
+	req.Header.Set("telnyx-timestamp", ts)
+	req.Header.Set("telnyx-signature-ed25519", base64.StdEncoding.EncodeToString(sig))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid signed webhook, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Bad signature must be rejected with 401
+	reqBad := httptest.NewRequest(http.MethodPost, "/webhooks/comms/email", bytes.NewReader(raw))
+	reqBad.Header.Set("telnyx-timestamp", ts)
+	reqBad.Header.Set("telnyx-signature-ed25519", base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize)))
+	recBad := httptest.NewRecorder()
+	mux.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad signature, got %d", recBad.Code)
+	}
+
+	// Verify thread exists, starred & labeled by filter rule
+	threads, err := svc.store.ListThreads(ctx, ThreadListFilter{UserID: user.ID, Folder: "inbox"})
+	if err != nil || len(threads) != 1 {
+		t.Fatalf("expected 1 thread, got %d err=%v", len(threads), err)
+	}
+	if !threads[0].IsStarred || len(threads[0].LabelIDs) != 1 || threads[0].LabelIDs[0] != lbl.ID {
+		t.Fatalf("filter rule did not apply: %+v", threads[0])
+	}
+
+	// Send a reply in-thread with Undo-Send, undo it, then send immediately
+	msg, _, err := svc.ComposeOrSend(ctx, user, ComposeRequest{
+		ThreadID:        threads[0].ID,
+		To:              []Address{{Email: "billing@vendor.test"}},
+		Subject:         "Re: Invoice #1042",
+		TextBody:        "Hold on!",
+		UndoDelaySecond: 10,
+	})
+	if err != nil || msg.DeliveryStatus != "pending_undo" {
+		t.Fatalf("expected pending_undo, got %+v err=%v", msg, err)
+	}
+	undone, err := svc.UndoSend(ctx, user, msg.ID)
+	if err != nil || !undone.IsDraft || undone.DeliveryStatus != "draft" {
+		t.Fatalf("expected draft after undo, got %+v err=%v", undone, err)
+	}
+
+	// Now send without delay and verify Telnyx delivery webhook updates status
+	sentMsg, _, err := svc.ComposeOrSend(ctx, user, ComposeRequest{
+		DraftID:  undone.ID,
+		ThreadID: threads[0].ID,
+		To:       []Address{{Email: "billing@vendor.test"}},
+		Subject:  "Re: Invoice #1042",
+		TextBody: "Paid, thank you!",
+	})
+	if err != nil || sentMsg.DeliveryStatus != "sent" || sentMsg.TelnyxMessageID != "tx_1" {
+		t.Fatalf("expected sent message tx_1, got %+v err=%v", sentMsg, err)
+	}
+
+	// Deliver status webhook
+	delivPayload := map[string]any{
+		"data": map[string]any{
+			"event_type": "email.delivered",
+			"payload": map[string]any{
+				"id":     "tx_1",
+				"status": "delivered",
+			},
+		},
+	}
+	delivRaw, _ := json.Marshal(delivPayload)
+	delivSig := ed25519.Sign(priv, append([]byte(ts+"|"), delivRaw...))
+	reqDeliv := httptest.NewRequest(http.MethodPost, "/webhooks/comms/email", bytes.NewReader(delivRaw))
+	reqDeliv.Header.Set("telnyx-timestamp", ts)
+	reqDeliv.Header.Set("telnyx-signature-ed25519", base64.StdEncoding.EncodeToString(delivSig))
+	recDeliv := httptest.NewRecorder()
+	mux.ServeHTTP(recDeliv, reqDeliv)
+	if recDeliv.Code != http.StatusOK {
+		t.Fatalf("expected 200 for delivery webhook, got %d", recDeliv.Code)
+	}
+	refreshed, _ := svc.store.GetMessage(ctx, sentMsg.ID)
+	if refreshed.DeliveryStatus != "delivered" {
+		t.Fatalf("expected delivered status, got %q", refreshed.DeliveryStatus)
+	}
+}
+
+func TestSnoozeWakeupAndSSRFGuard(t *testing.T) {
+	_, svc, _, user, _, _ := setupTestEnv(t)
+	ctx := context.Background()
+	_, _ = svc.EnsureUserMailbox(ctx, user)
+
+	_, thread, err := svc.ComposeOrSend(ctx, user, ComposeRequest{
+		To:       []Address{{Email: "friend@example.org"}},
+		Subject:  "Dinner Friday?",
+		TextBody: "Let's meet at 7pm.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().UTC().Add(-1 * time.Minute)
+	if _, err := svc.UpdateThreadAction(ctx, user, thread.ID, UpdateThreadRequest{SnoozedUntil: &past}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ProcessBackgroundTicks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	detail, err := svc.store.GetThread(ctx, thread.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Thread.Folder != "inbox" || detail.Thread.SnoozedUntil != nil || detail.Thread.UnreadCount == 0 {
+		t.Fatalf("expected snoozed thread to wake in inbox unread, got %+v", detail.Thread)
+	}
+
+	if !IsAllowedTelnyxBodyHost("https://cdn.telnyxstorage.com/obj/123") {
+		t.Fatal("expected telnyxstorage.com to be allowed")
+	}
+	if IsAllowedTelnyxBodyHost("http://169.254.169.254/latest/meta-data") || IsAllowedTelnyxBodyHost("https://evil-telnyx.com/x") {
+		t.Fatal("expected SSRF host to be rejected")
 	}
 }
