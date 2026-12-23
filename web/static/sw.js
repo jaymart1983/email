@@ -1,5 +1,14 @@
-const CACHE_NAME = 'email-pwa-v1';
-const SHELL_ASSETS = ['/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/icon-512.png'];
+const CACHE_NAME = 'email-pwa-v2';
+const SHELL_ASSETS = [
+  '/manifest.webmanifest',
+  '/logo.svg',
+  '/favicon.svg',
+  '/favicon.ico',
+  '/apple-touch-icon.png',
+  '/icon.svg',
+  '/icon-192.png',
+  '/icon-512.png'
+];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -23,6 +32,10 @@ self.addEventListener('fetch', (event) => {
   if (
     url.pathname.startsWith('/api/') ||
     url.pathname.startsWith('/auth/') ||
+    url.pathname === '/authorize' ||
+    url.pathname === '/token' ||
+    url.pathname === '/register' ||
+    url.pathname === '/revoke' ||
     url.pathname.startsWith('/mcp') ||
     url.pathname.startsWith('/webhooks/') ||
     url.pathname.startsWith('/.well-known/')

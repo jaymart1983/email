@@ -2,6 +2,7 @@
 FROM node:22-alpine AS web
 WORKDIR /src/web
 COPY web/package*.json ./
+COPY web/vendor ./vendor
 RUN npm ci || npm install
 COPY web/ ./
 RUN npm run build

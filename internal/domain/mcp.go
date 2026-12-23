@@ -6,8 +6,8 @@ import (
 	"errors"
 	"time"
 
-	"github.com/jaymart1983/modular-web-app-platform/pkg/auth"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/mcp"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/mcp"
 )
 
 // RegisterMCPTools registers Gmail-grade read/write/AI tools on the Streamable HTTP MCP server (/mcp).

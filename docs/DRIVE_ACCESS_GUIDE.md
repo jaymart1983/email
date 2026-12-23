@@ -31,6 +31,7 @@
 - **Cloudflare Tunnel:** `email.<domain>` → `http://app:8080` (catch-all `http_status:404`).
 - **Cache Bypass:** `/mcp`, `/auth/*`, `/authorize`, `/token`, `/register`, `/revoke`, `/.well-known/*`, `/api/*`, `/webhooks/*`.
 - **Cloudflare Access:** OFF on `/mcp`, `/.well-known/*`, and `/webhooks/*`.
+- **Cloudflare Turnstile & SSO Handoff:** Optional Turnstile applies strictly to human Google sign-in (`/auth/google/start`) while `/mcp`, `/.well-known/*`, `/register`, `/token`, `/auth/sso/handoff`, and `/webhooks/*` stay exempt. Direct visits prompt for Google sign-in; cross-app SSO handoff enters via `/auth/sso/handoff` and outbound switching uses `/auth/sso/launch` + `/.well-known/jwks.json`.
 - **Telnyx Email Domain (`<domain>`):** Ownership TXT, DKIM TXT (`telnyx1._domainkey`), MX (`10 mx.telnyx.com`), SPF (`v=spf1 include:spf.telnyx.com ~all`), DMARC (`_dmarc`), inbound catch-all enabled, domain webhook subscribed to `https://email.<domain>/webhooks/comms/email`.
 
 ## 6. Required Environment Variables (Names Only — Never Paste Values)
@@ -38,7 +39,9 @@
 - `EMAIL_DOMAIN`
 - `EMAIL_SESSION_SECRET` (`APP_SESSION_KEY`)
 - `HOMELAB_GOOGLE_CLIENT_ID` / `HOMELAB_GOOGLE_CLIENT_SECRET` *(shared Homelab Google OIDC client)*
-- `EMAIL_AUTH_ALLOWED_EMAILS` / `EMAIL_AUTH_ADMIN_EMAILS`
+- `EMAIL_AUTH_ALLOWED_EMAILS` / `EMAIL_AUTH_ADMIN_EMAILS` / `EMAIL_AUTH_SESSION_DAYS`
+- `EMAIL_AUTH_SSO_TRUSTED_ISSUERS` / `EMAIL_AUTH_SSO_APPS` / `EMAIL_AUTH_SSO_ALLOWED_TARGETS` / `EMAIL_AUTH_SSO_ISSUER_ENABLED` / `EMAIL_AUTH_START_RATE_LIMIT`
+- `EMAIL_TURNSTILE_SITE_KEY` / `EMAIL_TURNSTILE_SECRET_KEY`
 - `EMAIL_DB_PASSWORD` / `EMAIL_DB_APP_PASSWORD`
 - `EMAIL_CLOUDFLARE_TUNNEL_TOKEN`
 - `EMAIL_TELNYX_API_KEY` / `EMAIL_TELNYX_PUBLIC_KEY` / `EMAIL_TELNYX_DOMAIN_ID`

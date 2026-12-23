@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { AppSwitcher, type MeResponse, type SSOApp } from '@mwap/ui';
   import { apiFetch } from '$lib/api';
   import type { User } from '$lib/types';
   import SignInView from '$lib/components/SignInView.svelte';
@@ -18,6 +19,10 @@
 
   let loading = $state(true);
   let user = $state<User | null>(null);
+  let appSlug = $state('email');
+  let ssoApps = $state<SSOApp[]>([]);
+  let turnstileSiteKey = $state<string | undefined>(undefined);
+  let devLogin = $state(false);
   let threads = $state<AiThread[]>([]);
   let activeId = $state('');
   let messages = $state<AiMessage[]>([]);
@@ -27,7 +32,11 @@
   async function init() {
     loading = true;
     try {
-      const me = await apiFetch<{ authenticated: boolean; user?: User }>('/api/me');
+      const me = await apiFetch<MeResponse>('/api/me');
+      appSlug = me.app_slug || 'email';
+      ssoApps = me.sso_apps || [];
+      turnstileSiteKey = me.turnstile_enabled ? (me.turnstile_site_key || '') : '';
+      devLogin = Boolean(me.dev_login);
       if (!me.authenticated || !me.user) {
         user = null;
         return;
@@ -85,12 +94,13 @@
 {#if loading}
   <main class="ai-shell"><p>Loading AI Assistant…</p></main>
 {:else if !user}
-  <SignInView onSignedIn={init} />
+  <SignInView onSignedIn={init} {turnstileSiteKey} {devLogin} />
 {:else}
   <div class="ai-shell">
     <header class="ai-head">
       <a class="btn" href="/">← Back to Inbox</a>
       <h1>✨ Email AI Assistant</h1>
+      <AppSwitcher apps={ssoApps} currentSlug={appSlug} align="right" />
       <button type="button" class="btn btn-primary" onclick={createThread}>+ New chat</button>
     </header>
 
