@@ -1,11 +1,16 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { AppSwitcher, type MeResponse, type SSOApp } from '@mwap/ui';
   import { apiFetch, enableWebPush } from '$lib/api';
   import type { BootstrapResponse, FilterRule, Label, Mailbox, User } from '$lib/types';
   import SignInView from '$lib/components/SignInView.svelte';
 
   let loading = $state(true);
   let user = $state<User | null>(null);
+  let appSlug = $state('email');
+  let ssoApps = $state<SSOApp[]>([]);
+  let turnstileSiteKey = $state<string | undefined>(undefined);
+  let devLogin = $state(false);
   let emailDomain = $state('');
   let mailboxes = $state<Mailbox[]>([]);
   let labels = $state<Label[]>([]);
@@ -49,7 +54,11 @@
   async function loadAll() {
     loading = true;
     try {
-      const me = await apiFetch<{ authenticated: boolean }>('/api/me');
+      const me = await apiFetch<MeResponse>('/api/me');
+      appSlug = me.app_slug || 'email';
+      ssoApps = me.sso_apps || [];
+      turnstileSiteKey = me.turnstile_enabled ? (me.turnstile_site_key || '') : '';
+      devLogin = Boolean(me.dev_login);
       if (!me.authenticated) {
         user = null;
         return;
@@ -226,13 +235,14 @@
 {#if loading}
   <main class="settings-shell"><p>Loading settings…</p></main>
 {:else if !user}
-  <SignInView onSignedIn={loadAll} />
+  <SignInView onSignedIn={loadAll} {turnstileSiteKey} {devLogin} />
 {:else}
   <div class="settings-shell">
     <header class="settings-head">
       <a class="btn" href="/">← Back to Inbox</a>
       <h1>Settings</h1>
       <span class="pill">{user.email} ({user.role})</span>
+      <AppSwitcher apps={ssoApps} currentSlug={appSlug} align="right" />
     </header>
 
     {#if statusMsg}

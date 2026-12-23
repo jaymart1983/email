@@ -5,8 +5,8 @@ package domain
 import (
 	"net/http"
 
-	"github.com/jaymart1983/modular-web-app-platform/pkg/auth"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/mcp"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/mcp"
 )
 
 // Register wires all custom email HTTP routes, Telnyx webhook, and MCP tools into the platform server.

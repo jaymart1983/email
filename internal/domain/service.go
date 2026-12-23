@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jaymart1983/modular-web-app-platform/pkg/auth"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/media"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/notify"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/sse"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/media"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/notify"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/sse"
 )
 
 // Options configures the email domain Service.

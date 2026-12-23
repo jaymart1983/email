@@ -9,15 +9,16 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/jaymart1983/modular-web-app-platform/pkg/auth"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/config"
-	"github.com/jaymart1983/modular-web-app-platform/pkg/mcp"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/config"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/mcp"
 )
 
 type mockTransport struct {
@@ -272,5 +273,249 @@ func TestSnoozeWakeupAndSSRFGuard(t *testing.T) {
 	}
 	if IsAllowedTelnyxBodyHost("http://169.254.169.254/latest/meta-data") || IsAllowedTelnyxBodyHost("https://evil-telnyx.com/x") {
 		t.Fatal("expected SSRF host to be rejected")
+	}
+}
+
+type stubTurnstileVerifier struct {
+	expectedToken string
+}
+
+func (s stubTurnstileVerifier) Verify(_ context.Context, token, _ string) error {
+	if token == "" || token != s.expectedToken {
+		return auth.ErrTurnstileFailed
+	}
+	return nil
+}
+
+func TestSSOHandoffDirectVisitAndTurnstileMCPExemptions(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+
+	trustedIssuer := "https://hub.example.test"
+	hubSigner, err := auth.NewSSOSigner(trustedIssuer, []byte(strings.Repeat("h", 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksServer := httptest.NewServer(http.HandlerFunc(hubSigner.HandleJWKS))
+	defer jwksServer.Close()
+
+	cfg, err := config.Load(func(k string) (string, bool) {
+		m := map[string]string{
+			"APP_SLUG":                 "email",
+			"APP_NAME":                 "Email",
+			"APP_PUBLIC_ORIGIN":        "https://email.example.test",
+			"APP_SESSION_KEY":          strings.Repeat("e", 32),
+			"GOOGLE_CLIENT_ID":         "test-google-client-id",
+			"GOOGLE_CLIENT_SECRET":     "test-google-client-secret",
+			"AUTH_ALLOWED_EMAILS":      "alice@example.test",
+			"AUTH_ADMIN_EMAILS":        "alice@example.test",
+			"AUTH_SSO_TRUSTED_ISSUERS": trustedIssuer,
+			"AUTH_SSO_APPS":            "hub=https://hub.example.test|Hub,email=https://email.example.test|Email",
+			"AUTH_SSO_ISSUER_ENABLED":  "1",
+			"TURNSTILE_SITE_KEY":       "0x-test-site-key",
+			"TURNSTILE_SECRET_KEY":     "0x-test-secret-key",
+			"TELNYX_PUBLIC_KEY":        pubB64,
+		}
+		v, ok := m[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authStore := auth.NewMemoryStore()
+	authSvc := auth.NewService(cfg, authStore, nil)
+	authSvc.SSOVerifier().SetIssuerJWKSURL(trustedIssuer, jwksServer.URL)
+	authSvc.SSOVerifier().SetHTTPClient(jwksServer.Client())
+	authSvc.SetTurnstileVerifier(stubTurnstileVerifier{expectedToken: "valid-cf-token"})
+
+	mcpSrv := mcp.NewServer(cfg, mcp.NewMemoryStore(), authSvc, authStore)
+	svc := NewService(Options{
+		EmailDomain: "example.test",
+		Store:       NewMemoryStore(),
+		Transport:   &mockTransport{},
+	})
+	mux := http.NewServeMux()
+	authSvc.RegisterRoutes(mux)
+	mcpSrv.RegisterRoutes(mux)
+	Register(mux, authSvc, authStore, mcpSrv, svc, pubB64, false)
+
+	// 1. Direct unauthenticated visit: /api/me returns authenticated=false + Turnstile config, /api/mail/bootstrap is 401.
+	meRec := httptest.NewRecorder()
+	mux.ServeHTTP(meRec, httptest.NewRequest(http.MethodGet, "/api/me", nil))
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/me status = %d", meRec.Code)
+	}
+	var meAnon struct {
+		Authenticated    bool   `json:"authenticated"`
+		AppSlug          string `json:"app_slug"`
+		TurnstileEnabled bool   `json:"turnstile_enabled"`
+		TurnstileSiteKey string `json:"turnstile_site_key"`
+		SSOEnabled       bool   `json:"sso_enabled"`
+	}
+	if err := json.Unmarshal(meRec.Body.Bytes(), &meAnon); err != nil {
+		t.Fatal(err)
+	}
+	if meAnon.Authenticated || !meAnon.TurnstileEnabled || meAnon.TurnstileSiteKey != "0x-test-site-key" || !meAnon.SSOEnabled {
+		t.Fatalf("unexpected direct-visit /api/me payload: %+v", meAnon)
+	}
+
+	cfgRec := httptest.NewRecorder()
+	mux.ServeHTTP(cfgRec, httptest.NewRequest(http.MethodGet, "/auth/config", nil))
+	if cfgRec.Code != http.StatusOK || !strings.Contains(cfgRec.Body.String(), "0x-test-site-key") {
+		t.Fatalf("unexpected /auth/config response: %d %s", cfgRec.Code, cfgRec.Body.String())
+	}
+
+	// 2. Turnstile enforced strictly on /auth/google/start (human sign-in).
+	startNoTok := httptest.NewRecorder()
+	mux.ServeHTTP(startNoTok, httptest.NewRequest(http.MethodGet, "/auth/google/start?next=/", nil))
+	if startNoTok.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on /auth/google/start without turnstile token, got %d", startNoTok.Code)
+	}
+
+	form := url.Values{
+		"next":                  {"/settings"},
+		"cf-turnstile-response": {"valid-cf-token"},
+	}
+	startReq := httptest.NewRequest(http.MethodPost, "/auth/google/start", strings.NewReader(form.Encode()))
+	startReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	startOK := httptest.NewRecorder()
+	mux.ServeHTTP(startOK, startReq)
+	if startOK.Code != http.StatusFound || !strings.Contains(startOK.Header().Get("Location"), "accounts.google.com") {
+		t.Fatalf("expected 302 redirect to Google OIDC with valid turnstile token, got %d loc=%q", startOK.Code, startOK.Header().Get("Location"))
+	}
+
+	// 3. Machine / OAuth / MCP / JWKS / Telnyx webhook routes remain completely exempt from Turnstile.
+	for _, path := range []string{
+		"/.well-known/oauth-protected-resource/mcp",
+		"/.well-known/oauth-authorization-server",
+		"/.well-known/jwks.json",
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on %s without turnstile, got %d", path, rec.Code)
+		}
+	}
+
+	regBody := `{"client_name":"Test MCP Client","redirect_uris":["https://client.example.test/cb"],"grant_types":["authorization_code"],"response_types":["code"],"token_endpoint_auth_method":"none"}`
+	regReq := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(regBody))
+	regReq.Header.Set("Content-Type", "application/json")
+	regRec := httptest.NewRecorder()
+	mux.ServeHTTP(regRec, regReq)
+	if regRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on /register without turnstile, got %d: %s", regRec.Code, regRec.Body.String())
+	}
+
+	tokReq := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader("grant_type=authorization_code"))
+	tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokRec := httptest.NewRecorder()
+	mux.ServeHTTP(tokRec, tokReq)
+	if tokRec.Code == http.StatusForbidden {
+		t.Fatalf("expected /token to bypass turnstile (not 403), got %d", tokRec.Code)
+	}
+
+	mcpReq := httptest.NewRequest(http.MethodPost, "https://email.example.test/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	mcpReq.Header.Set("Content-Type", "application/json")
+	mcpRec := httptest.NewRecorder()
+	mux.ServeHTTP(mcpRec, mcpReq)
+	if mcpRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 bearer challenge on /mcp (not 403 turnstile), got %d", mcpRec.Code)
+	}
+
+	// Telnyx webhook also exempt from Turnstile.
+	whRaw := []byte(`{"data":{"event_type":"email.delivered","payload":{"id":"unknown-id"}}}`)
+	ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+	whSig := ed25519.Sign(priv, append([]byte(ts+"|"), whRaw...))
+	whReq := httptest.NewRequest(http.MethodPost, "/webhooks/comms/email", bytes.NewReader(whRaw))
+	whReq.Header.Set("telnyx-timestamp", ts)
+	whReq.Header.Set("telnyx-signature-ed25519", base64.StdEncoding.EncodeToString(whSig))
+	whRec := httptest.NewRecorder()
+	mux.ServeHTTP(whRec, whReq)
+	if whRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on signed /webhooks/comms/email without turnstile, got %d", whRec.Code)
+	}
+
+	// 4. SSO Handoff from trusted issuer logs in seamlessly, sets session cookie, and rejects replay / untrusted / denied.
+	handoffJWT, err := hubSigner.MintHandoffToken("https://email.example.test", "google-sub-alice", "alice@example.test", "Alice Example", 45*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoffRec := httptest.NewRecorder()
+	mux.ServeHTTP(handoffRec, httptest.NewRequest(http.MethodGet, "/auth/sso/handoff?token="+url.QueryEscape(handoffJWT)+"&next=%2Fsettings", nil))
+	if handoffRec.Code != http.StatusSeeOther || handoffRec.Header().Get("Location") != "/settings" {
+		t.Fatalf("expected 303 -> /settings on valid SSO handoff, got %d loc=%q body=%q", handoffRec.Code, handoffRec.Header().Get("Location"), handoffRec.Body.String())
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range handoffRec.Result().Cookies() {
+		if c.Name == cfg.SessionCookieName() {
+			sessionCookie = c
+			break
+		}
+	}
+	if sessionCookie == nil || sessionCookie.Value == "" {
+		t.Fatalf("expected session cookie %q after SSO handoff", cfg.SessionCookieName())
+	}
+
+	// Session cookie authenticates /api/me (with sso_apps) and /api/mail/bootstrap.
+	meAuthReq := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	meAuthReq.AddCookie(sessionCookie)
+	meAuthRec := httptest.NewRecorder()
+	mux.ServeHTTP(meAuthRec, meAuthReq)
+	if meAuthRec.Code != http.StatusOK || !strings.Contains(meAuthRec.Body.String(), `"authenticated":true`) || !strings.Contains(meAuthRec.Body.String(), `"https://hub.example.test"`) {
+		t.Fatalf("expected authenticated /api/me with sso_apps, got %d %s", meAuthRec.Code, meAuthRec.Body.String())
+	}
+
+	bootReq := httptest.NewRequest(http.MethodGet, "/api/mail/bootstrap", nil)
+	bootReq.AddCookie(sessionCookie)
+	bootRec := httptest.NewRecorder()
+	mux.ServeHTTP(bootRec, bootReq)
+	if bootRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/mail/bootstrap after SSO handoff, got %d: %s", bootRec.Code, bootRec.Body.String())
+	}
+
+	// Outbound /auth/sso/launch mints handoff back to Hub.
+	launchReq := httptest.NewRequest(http.MethodGet, "/auth/sso/launch?app=hub&next=%2F", nil)
+	launchReq.AddCookie(sessionCookie)
+	launchRec := httptest.NewRecorder()
+	mux.ServeHTTP(launchRec, launchReq)
+	if launchRec.Code != http.StatusFound || !strings.HasPrefix(launchRec.Header().Get("Location"), "https://hub.example.test/auth/sso/handoff?") {
+		t.Fatalf("expected 302 to hub /auth/sso/handoff, got %d loc=%q", launchRec.Code, launchRec.Header().Get("Location"))
+	}
+
+	// Single-use JTI replay must fail with 401.
+	replayRec := httptest.NewRecorder()
+	mux.ServeHTTP(replayRec, httptest.NewRequest(http.MethodGet, "/auth/sso/handoff?token="+url.QueryEscape(handoffJWT), nil))
+	if replayRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on replayed SSO handoff JWT, got %d", replayRec.Code)
+	}
+
+	// Non-allowlisted email from trusted issuer must fail with 403.
+	deniedJWT, err := hubSigner.MintHandoffToken("https://email.example.test", "google-sub-mallory", "mallory@example.test", "Mallory", 45*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deniedRec := httptest.NewRecorder()
+	mux.ServeHTTP(deniedRec, httptest.NewRequest(http.MethodGet, "/auth/sso/handoff?token="+url.QueryEscape(deniedJWT), nil))
+	if deniedRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-allowlisted user in SSO handoff, got %d", deniedRec.Code)
+	}
+
+	// Untrusted issuer must fail with 401.
+	rogueSigner, err := auth.NewSSOSigner("https://rogue.example.test", []byte(strings.Repeat("r", 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rogueJWT, err := rogueSigner.MintHandoffToken("https://email.example.test", "google-sub-alice", "alice@example.test", "Alice Example", 45*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rogueRec := httptest.NewRecorder()
+	mux.ServeHTTP(rogueRec, httptest.NewRequest(http.MethodGet, "/auth/sso/handoff?token="+url.QueryEscape(rogueJWT), nil))
+	if rogueRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for untrusted issuer SSO handoff, got %d", rogueRec.Code)
 	}
 }
