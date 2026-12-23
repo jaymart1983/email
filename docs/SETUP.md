@@ -6,7 +6,7 @@ Runs the full container + PostgreSQL 16 on `http://127.0.0.1:8080` with local de
 - **Windows (PowerShell):** `./ops/local-up.ps1` (auto-detects Docker Desktop or Podman Desktop)
 
 ## Option 2: Unraid (Always-On Homelab + Cloudflare Tunnel)
-1. Create a dedicated Google OAuth 2.0 Web Client with redirect URI `https://email.<your-domain>/auth/google/callback`.
+1. Add redirect URI `https://email.<your-domain>/auth/google/callback` to the shared Homelab Google OAuth 2.0 Web Client (`HOMELAB_GOOGLE_CLIENT_ID` / `HOMELAB_GOOGLE_CLIENT_SECRET`).
 2. Create a dedicated Cloudflare Tunnel routing `email.<your-domain>` to `http://app:8080` with cache bypass on `/mcp`, `/auth/*`, `/authorize`, `/token`, `/register`, `/.well-known/*`, `/api/*`.
 3. Populate `/mnt/user/appdata/email/env/email.env` (`chmod 600`) from `ops/env/app.env.example`.
 4. Run `ops/deploy.sh`.

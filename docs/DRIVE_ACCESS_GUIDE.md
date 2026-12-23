@@ -22,7 +22,8 @@
 - **Android Chrome / Desktop Chrome & Edge:** Open `https://email.<domain>` → click **Install App** in the address bar.
 - Enable **Push Notifications** under `/settings` → **Appearance, Undo-Send & PWA Push**.
 
-## 4. Google Cloud OAuth Checklist
+## 4. Google Cloud OAuth Checklist (Shared Homelab OIDC Client)
+- Uses the single shared Homelab Google OAuth 2.0 Web Client (`HOMELAB_GOOGLE_CLIENT_ID` / `HOMELAB_GOOGLE_CLIENT_SECRET`).
 - Authorized Redirect URI (Prod): `https://email.<domain>/auth/google/callback`
 - Authorized Redirect URI (Preview): `https://email-preview.<domain>/auth/google/callback`
 
@@ -36,7 +37,7 @@
 - `EMAIL_APP_URL` (`APP_PUBLIC_ORIGIN`)
 - `EMAIL_DOMAIN`
 - `EMAIL_SESSION_SECRET` (`APP_SESSION_KEY`)
-- `EMAIL_GOOGLE_CLIENT_ID` / `EMAIL_GOOGLE_CLIENT_SECRET`
+- `HOMELAB_GOOGLE_CLIENT_ID` / `HOMELAB_GOOGLE_CLIENT_SECRET` *(shared Homelab Google OIDC client)*
 - `EMAIL_AUTH_ALLOWED_EMAILS` / `EMAIL_AUTH_ADMIN_EMAILS`
 - `EMAIL_DB_PASSWORD` / `EMAIL_DB_APP_PASSWORD`
 - `EMAIL_CLOUDFLARE_TUNNEL_TOKEN`
