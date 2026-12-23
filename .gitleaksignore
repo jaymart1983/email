@@ -1,0 +1,2 @@
+# Benign false positive: empty JOB_CRON_SECRET= followed by JOBS_DISABLE_INTERNAL_SCHEDULER=0 in initial app.env.example template
+4136380b3484833852ec187662e61876eb97b9a8:ops/env/app.env.example:generic-api-key:21

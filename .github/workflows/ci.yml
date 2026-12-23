@@ -6,6 +6,38 @@ on:
   pull_request:
 
 jobs:
+  privacy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Guard against tracked .env files
+        run: |
+          leaked="$(git ls-files '*.env' '*.env.*' '.env' '.env.*' | grep -vE '\.env\.example$' || true)"
+          if [ -n "$leaked" ]; then
+            echo "error: tracked env files detected:" >&2
+            echo "$leaked" >&2
+            exit 1
+          fi
+      - name: Generic secret scan (gitleaks, redacted)
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/repo:ro" -w /repo \
+            zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            git /repo --redact --no-banner --verbose=false
+      - name: Private blocked-terms privacy scan
+        if: env.HAS_OPS_TOKEN == 'true'
+        env:
+          HAS_OPS_TOKEN: ${{ secrets.HOMELAB_OPS_READ_TOKEN != '' }}
+          HOMELAB_OPS_READ_TOKEN: ${{ secrets.HOMELAB_OPS_READ_TOKEN }}
+        run: |
+          TMP_OPS="$(mktemp -d)"
+          trap 'rm -rf "$TMP_OPS"' EXIT
+          git clone --depth 1 --quiet \
+            "https://x-access-token:${HOMELAB_OPS_READ_TOKEN}@github.com/jaymart1983/homelab-ops.git" \
+            "$TMP_OPS"
+          python3 "$TMP_OPS/bin/privacy-scan" --working-tree .
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -13,8 +45,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: go vet ./...
-      - run: go test -race ./...
+          cache: false
+      - run: go vet -mod=vendor ./cmd/... ./internal/...
+      - run: go test -mod=vendor -race ./cmd/... ./internal/...
 
   web:
     runs-on: ubuntu-latest
@@ -23,7 +56,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: npm --prefix web ci || npm --prefix web install
+      - run: npm --prefix web ci --no-audit --no-fund || npm --prefix web install
       - run: npm --prefix web run lint
       - run: npm --prefix web run check
       - run: npm --prefix web run build
