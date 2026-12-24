@@ -8,7 +8,7 @@ Runs the full container + PostgreSQL 16 on `http://127.0.0.1:8080` with local de
 ## Option 2: Unraid (Always-On Homelab + Cloudflare Tunnel)
 1. Add redirect URI `https://email.<your-domain>/auth/google/callback` to the shared Homelab Google OAuth 2.0 Web Client (`HOMELAB_GOOGLE_CLIENT_ID` / `HOMELAB_GOOGLE_CLIENT_SECRET`).
 2. Create a dedicated Cloudflare Tunnel routing `email.<your-domain>` to `http://app:8080` with cache bypass on `/mcp`, `/auth/*`, `/authorize`, `/token`, `/register`, `/revoke`, `/.well-known/*`, `/api/*`, `/webhooks/*`. Keep Cloudflare Access OFF on `/mcp`, `/.well-known/*`, and `/webhooks/*`.
-3. Populate `/mnt/user/appdata/email/env/email.env` (`chmod 600`) from `ops/env/app.env.example` (optionally configuring `EMAIL_AUTH_SSO_*` for federated App Switcher / SSO handoff and `EMAIL_TURNSTILE_*` for human sign-in protection).
+3. Populate `/mnt/user/appdata/email/env/email.env` (`chmod 600`) from `ops/env/app.env.example` (optionally configuring `EMAIL_AUTH_SSO_*` for cross-app Ed25519 SSO handoff and `EMAIL_TURNSTILE_*` for human sign-in protection).
 4. Run `ops/deploy.sh`.
 
 ## Option 3: Cloudflare Workers + Containers (Scale-to-Zero Cloud)
