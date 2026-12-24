@@ -369,11 +369,28 @@ func TestSSOHandoffDirectVisitAndTurnstileMCPExemptions(t *testing.T) {
 		t.Fatalf("unexpected /auth/config response: %d %s", cfgRec.Code, cfgRec.Body.String())
 	}
 
-	// 2. Turnstile enforced strictly on /auth/google/start (human sign-in).
-	startNoTok := httptest.NewRecorder()
-	mux.ServeHTTP(startNoTok, httptest.NewRequest(http.MethodGet, "/auth/google/start?next=/", nil))
-	if startNoTok.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 on /auth/google/start without turnstile token, got %d", startNoTok.Code)
+	// 2. Turnstile enforced on /auth/google/start:
+	//    - Interactive GET without token redirects back to SignInCard (/?next=...) to solve Turnstile first.
+	//    - POST without token (or with invalid token) fails closed with 403.
+	//    - Unauthenticated MCP /authorize redirects cleanly to /?next=... (Turnstile-safe).
+	startGetNoTok := httptest.NewRecorder()
+	mux.ServeHTTP(startGetNoTok, httptest.NewRequest(http.MethodGet, "/auth/google/start?next=/settings", nil))
+	if startGetNoTok.Code != http.StatusFound || startGetNoTok.Header().Get("Location") != "/?next=%2Fsettings" {
+		t.Fatalf("expected 302 -> /?next=%%2Fsettings on GET /auth/google/start without turnstile token, got %d loc=%q", startGetNoTok.Code, startGetNoTok.Header().Get("Location"))
+	}
+
+	startPostNoTok := httptest.NewRecorder()
+	postNoTokReq := httptest.NewRequest(http.MethodPost, "/auth/google/start", strings.NewReader("next=%2Fsettings"))
+	postNoTokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	mux.ServeHTTP(startPostNoTok, postNoTokReq)
+	if startPostNoTok.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on POST /auth/google/start without turnstile token, got %d", startPostNoTok.Code)
+	}
+
+	authzRec := httptest.NewRecorder()
+	mux.ServeHTTP(authzRec, httptest.NewRequest(http.MethodGet, "/authorize?client_id=test&redirect_uri=https%3A%2F%2Fclient.example.test%2Fcb&response_type=code", nil))
+	if authzRec.Code != http.StatusFound || !strings.HasPrefix(authzRec.Header().Get("Location"), "/?next=%2Fauthorize") {
+		t.Fatalf("expected Turnstile-safe 302 -> /?next=%%2Fauthorize... on unauthenticated /authorize, got %d loc=%q", authzRec.Code, authzRec.Header().Get("Location"))
 	}
 
 	form := url.Values{
