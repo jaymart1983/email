@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { AppSwitcher, type MeResponse, type SSOApp } from '@mwap/ui';
+  import type { MeResponse } from '@mwap/ui';
   import { apiFetch, avatarColor, connectMailEvents, formatShortDate, initials } from '$lib/api';
   import type {
     BootstrapResponse,
@@ -19,8 +19,6 @@
 
   let loadingAuth = $state(true);
   let user = $state<User | null>(null);
-  let appSlug = $state('email');
-  let ssoApps = $state<SSOApp[]>([]);
   let turnstileSiteKey = $state<string | undefined>(undefined);
   let devLogin = $state(false);
   let emailDomain = $state('');
@@ -127,8 +125,6 @@
     loadingAuth = true;
     try {
       const me = await apiFetch<MeResponse>('/api/me');
-      appSlug = me.app_slug || 'email';
-      ssoApps = me.sso_apps || [];
       turnstileSiteKey = me.turnstile_enabled ? (me.turnstile_site_key || '') : '';
       devLogin = Boolean(me.dev_login);
       if (!me.authenticated) {
@@ -564,7 +560,6 @@
         <a class="icon-btn" href="/assistant" aria-label="AI Assistant">✨</a>
         <a class="icon-btn" href="/settings" aria-label="Settings">⚙</a>
         <button type="button" class="icon-btn" aria-label="Keyboard shortcuts" onclick={() => shortcutsDialogEl?.showModal()}>?</button>
-        <AppSwitcher apps={ssoApps} currentSlug={appSlug} align="right" />
         <button type="button" class="account-pill" aria-label="Sign out" onclick={signOut}>
           <span class="avatar" style={`background:${avatarColor(user.email)}`}>
             {#if user.avatar_url}
