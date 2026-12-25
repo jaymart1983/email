@@ -7,6 +7,10 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -534,5 +538,137 @@ func TestSSOHandoffDirectVisitAndTurnstileMCPExemptions(t *testing.T) {
 	mux.ServeHTTP(rogueRec, httptest.NewRequest(http.MethodGet, "/auth/sso/handoff?token="+url.QueryEscape(rogueJWT), nil))
 	if rogueRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for untrusted issuer SSO handoff, got %d", rogueRec.Code)
+	}
+}
+
+func TestProfileAvatarAndDefaultRoleBootstrap(t *testing.T) {
+	cfg, err := config.Load(func(k string) (string, bool) {
+		m := map[string]string{
+			"APP_SLUG":            "email",
+			"APP_NAME":            "Email",
+			"APP_PUBLIC_ORIGIN":   "https://email.example.test",
+			"APP_SESSION_KEY":     strings.Repeat("p", 32),
+			"GOOGLE_CLIENT_ID":    "test-google-client-id",
+			"GOOGLE_CLIENT_SECRET": "test-google-client-secret",
+			"AUTH_ALLOWED_EMAILS": "first@example.test,second@example.test",
+			"AUTH_DEFAULT_ROLE":   "member",
+			"AUTH_PROFILE_FIELDS": "about_me,phone,address",
+		}
+		v, ok := m[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authStore := auth.NewMemoryStore()
+	authSvc := auth.NewService(cfg, authStore, nil)
+	mux := http.NewServeMux()
+	authSvc.RegisterRoutes(mux)
+
+	// First user atomically bootstraps as admin; subsequent non-admin user gets AUTH_DEFAULT_ROLE (member).
+	firstUser, err := authSvc.ResolveFederatedUser(context.Background(), "sub-first", "first@example.test", "First User")
+	if err != nil || firstUser.Role != "admin" {
+		t.Fatalf("expected first user to bootstrap as admin, got user=%+v err=%v", firstUser, err)
+	}
+	secondUser, err := authSvc.ResolveFederatedUser(context.Background(), "sub-second", "second@example.test", "Second User")
+	if err != nil || secondUser.Role != "member" {
+		t.Fatalf("expected second user to receive default role member, got user=%+v err=%v", secondUser, err)
+	}
+
+	// Authenticate via SSO handoff from a trusted issuer to obtain a real session cookie.
+	trustedIssuer := "https://hub.example.test"
+	signer, err := auth.NewSSOSigner(trustedIssuer, []byte(strings.Repeat("s", 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksSrv := httptest.NewServer(http.HandlerFunc(signer.HandleJWKS))
+	defer jwksSrv.Close()
+	verifier := auth.NewSSOVerifier(cfg.PublicOrigin, []string{trustedIssuer}, auth.NewMemoryJTIStore(), jwksSrv.Client())
+	verifier.SetIssuerJWKSURL(trustedIssuer, jwksSrv.URL)
+	authSvc.SetSSOVerifier(verifier)
+
+	tok, err := signer.MintHandoffToken(cfg.PublicOrigin, "sub-second", "second@example.test", "Second User", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hRec := httptest.NewRecorder()
+	mux.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/auth/sso/handoff?token="+url.QueryEscape(tok), nil))
+	if hRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on SSO handoff, got %d", hRec.Code)
+	}
+	var sessCookie *http.Cookie
+	for _, c := range hRec.Result().Cookies() {
+		if c.Name == cfg.SessionCookieName() {
+			sessCookie = c
+			break
+		}
+	}
+	if sessCookie == nil {
+		t.Fatal("missing session cookie")
+	}
+
+	// PATCH /api/me/profile rejects disabled fields fail-closed (400 profile_field_disabled).
+	badPatchReq := httptest.NewRequest(http.MethodPatch, "/api/me/profile", strings.NewReader(`{"timezone":"UTC"}`))
+	badPatchReq.Header.Set("Content-Type", "application/json")
+	badPatchReq.AddCookie(sessCookie)
+	badPatchRec := httptest.NewRecorder()
+	mux.ServeHTTP(badPatchRec, badPatchReq)
+	if badPatchRec.Code != http.StatusBadRequest || !strings.Contains(badPatchRec.Body.String(), "profile_field_disabled") {
+		t.Fatalf("expected 400 profile_field_disabled for disabled timezone field, got %d body=%s", badPatchRec.Code, badPatchRec.Body.String())
+	}
+
+	// PATCH /api/me/profile updates display_name + enabled fields.
+	patchReq := httptest.NewRequest(http.MethodPatch, "/api/me/profile", strings.NewReader(`{"display_name":"Updated Member","about_me":"Hello","phone":"555-0100","address":"123 Main St"}`))
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchReq.AddCookie(sessCookie)
+	patchRec := httptest.NewRecorder()
+	mux.ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/me/profile status = %d body=%s", patchRec.Code, patchRec.Body.String())
+	}
+	if !strings.Contains(patchRec.Body.String(), `"Updated Member"`) || !strings.Contains(patchRec.Body.String(), `"555-0100"`) {
+		t.Fatalf("unexpected profile response: %s", patchRec.Body.String())
+	}
+
+	// POST /api/me/avatar uploads valid PNG and GET /api/users/{id}/avatar serves it.
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 29, G: 78, B: 216, A: 255})
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, err := mw.CreateFormFile("avatar", "avatar.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fw.Write(pngBuf.Bytes())
+	_ = mw.Close()
+
+	upReq := httptest.NewRequest(http.MethodPost, "/api/me/avatar", &body)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upReq.AddCookie(sessCookie)
+	upRec := httptest.NewRecorder()
+	mux.ServeHTTP(upRec, upReq)
+	if upRec.Code != http.StatusOK || !strings.Contains(upRec.Body.String(), "/api/users/"+secondUser.ID+"/avatar") {
+		t.Fatalf("POST /api/me/avatar status = %d body=%s", upRec.Code, upRec.Body.String())
+	}
+
+	getAvReq := httptest.NewRequest(http.MethodGet, "/api/users/"+secondUser.ID+"/avatar", nil)
+	getAvReq.AddCookie(sessCookie)
+	getAvRec := httptest.NewRecorder()
+	mux.ServeHTTP(getAvRec, getAvReq)
+	if getAvRec.Code != http.StatusOK || getAvRec.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("GET avatar status=%d ct=%q", getAvRec.Code, getAvRec.Header().Get("Content-Type"))
+	}
+
+	delAvReq := httptest.NewRequest(http.MethodDelete, "/api/me/avatar", nil)
+	delAvReq.AddCookie(sessCookie)
+	delAvRec := httptest.NewRecorder()
+	mux.ServeHTTP(delAvRec, delAvReq)
+	if delAvRec.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/me/avatar status=%d body=%s", delAvRec.Code, delAvRec.Body.String())
 	}
 }

@@ -2,7 +2,7 @@
   import '../app.css';
   import { onMount } from 'svelte';
   import type { Snippet } from 'svelte';
-  import { themeStore } from '@mwap/ui';
+  import { PwaInstallBanner, themeStore } from '@mwap/ui';
   import { registerPWA } from '$lib/api';
 
   let { children }: { children: Snippet } = $props();
@@ -16,4 +16,5 @@
   });
 </script>
 
+<PwaInstallBanner appName="Email" logoSrc="/icon-192.png" />
 {@render children()}

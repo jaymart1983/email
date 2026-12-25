@@ -48,8 +48,10 @@ func (s *Service) RegisterHTTPRoutes(mux *http.ServeMux, authSvc *auth.Service, 
 		labels, _ := s.store.ListLabels(r.Context(), u.ID)
 		counts, _ := s.store.GetFolderCounts(r.Context(), u.ID, r.URL.Query().Get("mailbox_id"))
 		rules, _ := s.store.ListFilterRules(r.Context(), u.ID)
+		userView := *u
+		userView.AvatarURL = u.EffectiveAvatarURL()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"user":         u,
+			"user":         &userView,
 			"email_domain": s.emailDomain,
 			"transport":    s.transport.Name(),
 			"ai_enabled":   s.ai != nil && s.ai.APIKey != "",

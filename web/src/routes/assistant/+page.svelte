@@ -1,8 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import type { MeResponse } from '@mwap/ui';
+  import { ProfileMenu, type MeResponse, type SessionUser } from '@mwap/ui';
   import { apiFetch } from '$lib/api';
-  import type { User } from '$lib/types';
   import SignInView from '$lib/components/SignInView.svelte';
 
   interface AiThread {
@@ -18,7 +17,7 @@
   }
 
   let loading = $state(true);
-  let user = $state<User | null>(null);
+  let user = $state<SessionUser | null>(null);
   let turnstileSiteKey = $state<string | undefined>(undefined);
   let devLogin = $state(false);
   let threads = $state<AiThread[]>([]);
@@ -84,6 +83,11 @@
     }
   }
 
+  async function signOut() {
+    await fetch('/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    user = null;
+  }
+
   onMount(init);
 </script>
 
@@ -97,6 +101,7 @@
       <a class="btn" href="/">← Back to Inbox</a>
       <h1>✨ Email AI Assistant</h1>
       <button type="button" class="btn btn-primary" onclick={createThread}>+ New chat</button>
+      <ProfileMenu {user} onLogout={signOut} />
     </header>
 
     <div class="ai-grid">
