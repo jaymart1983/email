@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import type { MeResponse } from '@mwap/ui';
-  import { apiFetch, avatarColor, connectMailEvents, formatShortDate, initials } from '$lib/api';
+  import { ProfileMenu, type MeResponse, type SessionUser } from '@mwap/ui';
+  import { apiFetch, connectMailEvents, formatShortDate } from '$lib/api';
   import type {
     BootstrapResponse,
     Contact,
@@ -10,15 +10,14 @@
     Mailbox,
     Message,
     Thread,
-    ThreadDetail,
-    User
+    ThreadDetail
   } from '$lib/types';
   import SignInView from '$lib/components/SignInView.svelte';
   import ComposeDock from '$lib/components/ComposeDock.svelte';
   import ThreadReader from '$lib/components/ThreadReader.svelte';
 
   let loadingAuth = $state(true);
-  let user = $state<User | null>(null);
+  let user = $state<SessionUser | null>(null);
   let turnstileSiteKey = $state<string | undefined>(undefined);
   let devLogin = $state(false);
   let emailDomain = $state('');
@@ -132,7 +131,7 @@
         return;
       }
       const data = await apiFetch<BootstrapResponse>('/api/mail/bootstrap');
-      user = data.user;
+      user = me.user ?? data.user;
       emailDomain = data.email_domain;
       transportName = data.transport;
       mailboxes = data.mailboxes || [];
@@ -560,15 +559,7 @@
         <a class="icon-btn" href="/assistant" aria-label="AI Assistant">✨</a>
         <a class="icon-btn" href="/settings" aria-label="Settings">⚙</a>
         <button type="button" class="icon-btn" aria-label="Keyboard shortcuts" onclick={() => shortcutsDialogEl?.showModal()}>?</button>
-        <button type="button" class="account-pill" aria-label="Sign out" onclick={signOut}>
-          <span class="avatar" style={`background:${avatarColor(user.email)}`}>
-            {#if user.avatar_url}
-              <img src={user.avatar_url} alt="" />
-            {:else}
-              {initials(user.display_name, user.email)}
-            {/if}
-          </span>
-        </button>
+        <ProfileMenu {user} onLogout={signOut} />
       </div>
     </header>
 
@@ -941,13 +932,6 @@
     display: grid;
     place-items: center;
     color: var(--text-muted);
-  }
-  .account-pill {
-    border: none;
-    background: transparent;
-    padding: 2px;
-    border-radius: 50%;
-    cursor: pointer;
   }
   .nav-addr {
     overflow: hidden;

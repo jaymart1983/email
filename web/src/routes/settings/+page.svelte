@@ -1,12 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import type { MeResponse } from '@mwap/ui';
+  import { ProfileMenu, ProfileSettingsPanel, type MeResponse, type SessionUser } from '@mwap/ui';
   import { apiFetch, enableWebPush } from '$lib/api';
-  import type { BootstrapResponse, FilterRule, Label, Mailbox, User } from '$lib/types';
+  import type { BootstrapResponse, FilterRule, Label, Mailbox } from '$lib/types';
   import SignInView from '$lib/components/SignInView.svelte';
 
   let loading = $state(true);
-  let user = $state<User | null>(null);
+  let user = $state<SessionUser | null>(null);
+  let meData = $state<MeResponse | null>(null);
   let turnstileSiteKey = $state<string | undefined>(undefined);
   let devLogin = $state(false);
   let emailDomain = $state('');
@@ -53,6 +54,7 @@
     loading = true;
     try {
       const me = await apiFetch<MeResponse>('/api/me');
+      meData = me;
       turnstileSiteKey = me.turnstile_enabled ? (me.turnstile_site_key || '') : '';
       devLogin = Boolean(me.dev_login);
       if (!me.authenticated) {
@@ -60,7 +62,7 @@
         return;
       }
       const boot = await apiFetch<BootstrapResponse>('/api/mail/bootstrap');
-      user = boot.user;
+      user = me.user ?? boot.user;
       emailDomain = boot.email_domain;
       mailboxes = boot.mailboxes || [];
       labels = boot.labels || [];
@@ -213,6 +215,12 @@
     await loadAll();
   }
 
+  async function signOut() {
+    await fetch('/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    user = null;
+    meData = null;
+  }
+
   onMount(() => {
     try {
       const s = localStorage.getItem('color-scheme');
@@ -237,12 +245,25 @@
     <header class="settings-head">
       <a class="btn" href="/">← Back to Inbox</a>
       <h1>Settings</h1>
-      <span class="pill">{user.email} ({user.role})</span>
+      <div class="head-profile">
+        <ProfileMenu {user} onLogout={signOut} />
+      </div>
     </header>
 
     {#if statusMsg}
       <p class="status-banner" role="status">{statusMsg}</p>
     {/if}
+
+    <div class="profile-panel-wrap">
+      <ProfileSettingsPanel
+        {user}
+        me={meData}
+        onUpdated={(updated) => {
+          user = updated;
+        }}
+        onLogout={signOut}
+      />
+    </div>
 
     <main class="settings-grid">
       <section class="card">
@@ -331,7 +352,7 @@
           </select>
         </div>
 
-        <div class="pref-row">
+        <div id="notifications" class="pref-row">
           <span>Push Notifications (PWA)</span>
           <div>
             <button type="button" class="btn btn-primary" onclick={subscribePush}>🔔 Enable Push Notifications</button>
@@ -442,6 +463,14 @@
   .settings-head h1 {
     margin: 0;
     font-size: 1.45rem;
+    margin-right: auto;
+  }
+  .head-profile {
+    display: inline-flex;
+    align-items: center;
+  }
+  .profile-panel-wrap {
+    margin-bottom: 16px;
   }
   .status-banner {
     padding: 10px 14px;
