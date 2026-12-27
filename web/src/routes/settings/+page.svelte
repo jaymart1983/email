@@ -481,7 +481,7 @@
   }
   .settings-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr));
     gap: 16px;
   }
   h2 { margin: 0 0 8px; font-size: 1.1rem; }
