@@ -672,3 +672,121 @@ func TestProfileAvatarAndDefaultRoleBootstrap(t *testing.T) {
 		t.Fatalf("DELETE /api/me/avatar status=%d body=%s", delAvRec.Code, delAvRec.Body.String())
 	}
 }
+
+func TestPasskeyTOTPAndInviteAuthConfig(t *testing.T) {
+	cfg, err := config.Load(func(k string) (string, bool) {
+		m := map[string]string{
+			"APP_SLUG":                 "email",
+			"APP_NAME":                 "Email",
+			"APP_PUBLIC_ORIGIN":        "https://email.example.test",
+			"APP_SESSION_KEY":          strings.Repeat("v", 32),
+			"GOOGLE_CLIENT_ID":         "test-google-client-id",
+			"GOOGLE_CLIENT_SECRET":     "test-google-client-secret",
+			"AUTH_ALLOWED_EMAILS":      "admin@example.test,member@example.test",
+			"AUTH_ADMIN_EMAILS":        "admin@example.test",
+			"AUTH_ALLOW_PUBLIC_SIGNUP": "false",
+			"AUTH_PASSWORD_ENABLED":    "false",
+			"AUTH_PASSKEY_ENABLED":     "true",
+			"AUTH_EMAIL_OTP_ENABLED":   "true",
+			"AUTH_SMS_OTP_ENABLED":     "false",
+			"AUTH_TOTP_ENABLED":        "true",
+		}
+		v, ok := m[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authStore := auth.NewMemoryStore()
+	authSvc := auth.NewService(cfg, authStore, nil)
+	var sentInviteTo, sentInviteBody string
+	authSvc.SetEmailSender(func(_ context.Context, to, _, body string) error {
+		sentInviteTo = to
+		sentInviteBody = body
+		return nil
+	})
+	mux := http.NewServeMux()
+	authSvc.RegisterRoutes(mux)
+
+	// 1. /auth/config advertises passkey + email OTP + TOTP enabled while keeping public signup & password auth disabled.
+	cfgRec := httptest.NewRecorder()
+	mux.ServeHTTP(cfgRec, httptest.NewRequest(http.MethodGet, "/auth/config", nil))
+	if cfgRec.Code != http.StatusOK {
+		t.Fatalf("GET /auth/config status=%d", cfgRec.Code)
+	}
+	var ac struct {
+		PasskeyEnabled      bool `json:"passkey_enabled"`
+		EmailOTPEnabled     bool `json:"email_otp_enabled"`
+		TOTPEnabled         bool `json:"totp_enabled"`
+		SMSOTPEnabled       bool `json:"sms_otp_enabled"`
+		AllowPublicSignup   bool `json:"allow_public_signup"`
+		PasswordAuthEnabled bool `json:"password_auth_enabled"`
+	}
+	if err := json.Unmarshal(cfgRec.Body.Bytes(), &ac); err != nil {
+		t.Fatal(err)
+	}
+	if !ac.PasskeyEnabled || !ac.EmailOTPEnabled || !ac.TOTPEnabled || ac.SMSOTPEnabled || ac.AllowPublicSignup || ac.PasswordAuthEnabled {
+		t.Fatalf("unexpected /auth/config flags: %+v", ac)
+	}
+
+	// 2. Discoverable WebAuthn passkey login begin succeeds cleanly.
+	pkBegin := httptest.NewRecorder()
+	mux.ServeHTTP(pkBegin, httptest.NewRequest(http.MethodPost, "/auth/passkey/login/begin", nil))
+	if pkBegin.Code != http.StatusOK || !strings.Contains(pkBegin.Body.String(), `"challenge_id"`) {
+		t.Fatalf("POST /auth/passkey/login/begin status=%d body=%s", pkBegin.Code, pkBegin.Body.String())
+	}
+
+	// 3. Authenticate admin via trusted SSO handoff, then verify TOTP enrollment (SVG QR) + admin invite endpoint.
+	trustedIssuer := "https://hub.example.test"
+	signer, err := auth.NewSSOSigner(trustedIssuer, []byte(strings.Repeat("a", 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksSrv := httptest.NewServer(http.HandlerFunc(signer.HandleJWKS))
+	defer jwksSrv.Close()
+	verifier := auth.NewSSOVerifier(cfg.PublicOrigin, []string{trustedIssuer}, auth.NewMemoryJTIStore(), jwksSrv.Client())
+	verifier.SetIssuerJWKSURL(trustedIssuer, jwksSrv.URL)
+	authSvc.SetSSOVerifier(verifier)
+
+	tok, err := signer.MintHandoffToken(cfg.PublicOrigin, "sub-admin", "admin@example.test", "Admin", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hRec := httptest.NewRecorder()
+	mux.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/auth/sso/handoff?token="+url.QueryEscape(tok), nil))
+	if hRec.Code != http.StatusSeeOther {
+		t.Fatalf("SSO handoff status=%d", hRec.Code)
+	}
+	var adminCookie *http.Cookie
+	for _, c := range hRec.Result().Cookies() {
+		if c.Name == cfg.SessionCookieName() {
+			adminCookie = c
+			break
+		}
+	}
+	if adminCookie == nil {
+		t.Fatal("missing admin session cookie")
+	}
+
+	totpReq := httptest.NewRequest(http.MethodPost, "/api/me/totp/begin", nil)
+	totpReq.AddCookie(adminCookie)
+	totpRec := httptest.NewRecorder()
+	mux.ServeHTTP(totpRec, totpReq)
+	var totpResp struct {
+		QRSVG      string `json:"qr_svg"`
+		OTPAuthURI string `json:"otpauth_uri"`
+	}
+	if totpRec.Code != http.StatusOK || json.Unmarshal(totpRec.Body.Bytes(), &totpResp) != nil || !strings.HasPrefix(totpResp.QRSVG, "<svg") || !strings.HasPrefix(totpResp.OTPAuthURI, "otpauth://totp/") {
+		t.Fatalf("POST /api/me/totp/begin status=%d body=%s", totpRec.Code, totpRec.Body.String())
+	}
+
+	invReq := httptest.NewRequest(http.MethodPost, "/api/auth/invite", strings.NewReader(`{"email":"member@example.test"}`))
+	invReq.Header.Set("Content-Type", "application/json")
+	invReq.AddCookie(adminCookie)
+	invRec := httptest.NewRecorder()
+	mux.ServeHTTP(invRec, invReq)
+	if invRec.Code != http.StatusOK || sentInviteTo != "member@example.test" || !strings.Contains(sentInviteBody, "https://email.example.test/?auth_action=invite") {
+		t.Fatalf("POST /api/auth/invite status=%d to=%q body=%s emailBody=%q", invRec.Code, sentInviteTo, invRec.Body.String(), sentInviteBody)
+	}
+}

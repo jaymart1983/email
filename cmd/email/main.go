@@ -97,6 +97,23 @@ func main() {
 	telnyxDomainID := strings.TrimSpace(os.Getenv("TELNYX_DOMAIN_ID"))
 	telnyxClient := domain.NewTelnyxClient(cfg.TelnyxAPIKey, cfg.TelnyxPublicKey, telnyxDomainID)
 
+	// Wire transactional EmailSender via Telnyx so Email OTP and Admin Invite Links work automatically when configured.
+	if cfg.TelnyxAPIKey != "" && emailDomain != "" {
+		fromAddr := strings.TrimSpace(cfg.TelnyxFromEmail)
+		if fromAddr == "" {
+			fromAddr = "noreply@" + emailDomain
+		}
+		authSvc.SetEmailSender(func(sendCtx context.Context, to, subject, body string) error {
+			_, err := telnyxClient.Send(sendCtx, domain.OutboundMailRequest{
+				From:     domain.Address{Email: fromAddr, Name: cfg.AppName},
+				To:       []domain.Address{{Email: to}},
+				Subject:  subject,
+				TextBody: body,
+			})
+			return err
+		})
+	}
+
 	mailSvc := domain.NewService(domain.Options{
 		EmailDomain:    emailDomain,
 		TelnyxDomainID: telnyxDomainID,
