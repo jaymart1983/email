@@ -20,6 +20,7 @@
   let user = $state<SessionUser | null>(null);
   let turnstileSiteKey = $state<string | undefined>(undefined);
   let devLogin = $state(false);
+  let appVersion = $state<string | undefined>(undefined);
   let emailDomain = $state('');
   let transportName = $state('');
   let mailboxes = $state<Mailbox[]>([]);
@@ -126,6 +127,7 @@
       const me = await apiFetch<MeResponse>('/api/me');
       turnstileSiteKey = me.turnstile_enabled ? (me.turnstile_site_key || '') : '';
       devLogin = Boolean(me.dev_login);
+      appVersion = me.version || me.platform_version || undefined;
       if (!me.authenticated) {
         user = null;
         return;
@@ -559,7 +561,7 @@
         <a class="icon-btn" href="/assistant" aria-label="AI Assistant">✨</a>
         <a class="icon-btn" href="/settings" aria-label="Settings">⚙</a>
         <button type="button" class="icon-btn" aria-label="Keyboard shortcuts" onclick={() => shortcutsDialogEl?.showModal()}>?</button>
-        <ProfileMenu {user} onLogout={signOut} />
+        <ProfileMenu {user} version={appVersion} onLogout={signOut} />
       </div>
     </header>
 

@@ -20,6 +20,7 @@
   let user = $state<SessionUser | null>(null);
   let turnstileSiteKey = $state<string | undefined>(undefined);
   let devLogin = $state(false);
+  let appVersion = $state<string | undefined>(undefined);
   let threads = $state<AiThread[]>([]);
   let activeId = $state('');
   let messages = $state<AiMessage[]>([]);
@@ -32,6 +33,7 @@
       const me = await apiFetch<MeResponse>('/api/me');
       turnstileSiteKey = me.turnstile_enabled ? (me.turnstile_site_key || '') : '';
       devLogin = Boolean(me.dev_login);
+      appVersion = me.version || me.platform_version || undefined;
       if (!me.authenticated || !me.user) {
         user = null;
         return;
@@ -101,7 +103,7 @@
       <a class="btn" href="/">← Back to Inbox</a>
       <h1>✨ Email AI Assistant</h1>
       <button type="button" class="btn btn-primary" onclick={createThread}>+ New chat</button>
-      <ProfileMenu {user} onLogout={signOut} />
+      <ProfileMenu {user} version={appVersion} onLogout={signOut} />
     </header>
 
     <div class="ai-grid">
