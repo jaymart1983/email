@@ -26,6 +26,7 @@
     {devLogin}
     {turnstileSiteKey}
     onDevSignedIn={onSignedIn}
+    onSignedIn={() => onSignedIn?.()}
   />
 </main>
 
