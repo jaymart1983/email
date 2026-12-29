@@ -246,7 +246,7 @@
       <a class="btn" href="/">← Back to Inbox</a>
       <h1>Settings</h1>
       <div class="head-profile">
-        <ProfileMenu {user} onLogout={signOut} />
+        <ProfileMenu {user} version={meData?.version || meData?.platform_version || undefined} onLogout={signOut} />
       </div>
     </header>
 
