@@ -1,7 +1,11 @@
+name: email
+
 services:
   db:
     image: postgres:16-alpine
     restart: unless-stopped
+    labels:
+      net.unraid.docker.icon: "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/postgres.png"
     environment:
       POSTGRES_DB: email
       POSTGRES_USER: email_owner
@@ -22,6 +26,9 @@ services:
       args:
         APP_COMMIT: ${APP_COMMIT:-}
     restart: unless-stopped
+    labels:
+      net.unraid.docker.icon: "${EMAIL_APP_URL}/icon-192.png"
+      net.unraid.docker.webui: "${EMAIL_APP_URL}"
     depends_on:
       db:
         condition: service_healthy
@@ -74,6 +81,8 @@ services:
   cloudflared:
     image: cloudflare/cloudflared:latest
     restart: unless-stopped
+    labels:
+      net.unraid.docker.icon: "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/cloudflare.png"
     depends_on:
       - app
     command: tunnel --no-autoupdate run
