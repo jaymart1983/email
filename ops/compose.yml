@@ -3,13 +3,14 @@ name: email
 services:
   db:
     image: postgres:16-alpine
+    profiles: ["standalone"]
     restart: unless-stopped
     labels:
       net.unraid.docker.icon: "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/postgres.png"
     environment:
       POSTGRES_DB: email
       POSTGRES_USER: email_owner
-      POSTGRES_PASSWORD: ${EMAIL_DB_PASSWORD:?}
+      POSTGRES_PASSWORD: ${EMAIL_DB_PASSWORD:-}
     volumes:
       - /mnt/cache/appdata/email/pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -29,9 +30,12 @@ services:
     labels:
       net.unraid.docker.icon: "${EMAIL_APP_URL}/icon-192.png"
       net.unraid.docker.webui: "${EMAIL_APP_URL}"
-    depends_on:
-      db:
-        condition: service_healthy
+    networks:
+      default:
+      homelab-db:
+      homelab-ingress:
+        aliases:
+          - email-app
     read_only: true
     tmpfs:
       - /tmp
@@ -60,7 +64,7 @@ services:
       AUTH_START_RATE_LIMIT: ${EMAIL_AUTH_START_RATE_LIMIT:-20}
       TURNSTILE_SITE_KEY: ${EMAIL_TURNSTILE_SITE_KEY:-}
       TURNSTILE_SECRET_KEY: ${EMAIL_TURNSTILE_SECRET_KEY:-}
-      DATABASE_URL: postgres://email_app:${EMAIL_DB_APP_PASSWORD:?}@db:5432/email?sslmode=disable
+      DATABASE_URL: postgres://email_app:${EMAIL_DB_APP_PASSWORD:?}@${EMAIL_DB_HOST:-homelab-postgres}:5432/email?sslmode=disable
       EMAIL_DOMAIN: ${EMAIL_DOMAIN:?}
       COMMS_EMAIL_PROVIDER: telnyx
       TELNYX_API_KEY: ${EMAIL_TELNYX_API_KEY:?}
@@ -80,6 +84,7 @@ services:
 
   cloudflared:
     image: cloudflare/cloudflared:latest
+    profiles: ["standalone"]
     restart: unless-stopped
     labels:
       net.unraid.docker.icon: "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/cloudflare.png"
@@ -87,4 +92,10 @@ services:
       - app
     command: tunnel --no-autoupdate run
     environment:
-      TUNNEL_TOKEN: ${EMAIL_CLOUDFLARE_TUNNEL_TOKEN:?}
+      TUNNEL_TOKEN: ${EMAIL_CLOUDFLARE_TUNNEL_TOKEN:-}
+
+networks:
+  homelab-db:
+    external: true
+  homelab-ingress:
+    external: true
