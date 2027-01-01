@@ -30,11 +30,16 @@ func (s *Service) RegisterMCPTools(mcpSrv *mcp.Server, authStore auth.Store) {
 			if err != nil {
 				return nil, err
 			}
-			list, err := s.EnsureUserMailbox(ctx, u)
+			list, needsOnboarding, suggestedAlias, err := s.SyncUserMailboxes(ctx, u)
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"email_domain": s.emailDomain, "mailboxes": nonNilSlice(list)}, nil
+			return map[string]any{
+				"email_domain":     s.emailDomain,
+				"needs_onboarding": needsOnboarding,
+				"suggested_alias":  suggestedAlias,
+				"mailboxes":        nonNilSlice(list),
+			}, nil
 		},
 	})
 
@@ -63,7 +68,7 @@ func (s *Service) RegisterMCPTools(mcpSrv *mcp.Server, authStore auth.Store) {
 				in.Limit = 25
 			}
 			u, _ := resolveUser(ctx, p)
-			_, _ = s.EnsureUserMailbox(ctx, u)
+			_, _, _, _ = s.SyncUserMailboxes(ctx, u)
 			threads, err := s.store.ListThreads(ctx, ThreadListFilter{
 				UserID:     u.ID,
 				MailboxID:  in.MailboxID,

@@ -28,18 +28,29 @@ func isUniqueViolation(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }
 
+const pgMailboxAccessClause = `(
+	(m.is_shared = FALSE AND m.owner_user_id = $1::uuid)
+	OR (m.is_shared = TRUE AND m.shared_access_mode = 'all_users')
+	OR (m.is_shared = TRUE AND EXISTS (SELECT 1 FROM core.mailbox_members mm WHERE mm.mailbox_id = m.id AND mm.user_id = $1::uuid))
+)`
+
 func (s *PostgresStore) ListUserMailboxes(ctx context.Context, userID string) ([]*Mailbox, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT m.id::text, m.address, m.display_name, coalesce(m.owner_user_id::text, ''),
-		       m.is_shared, m.is_catch_all, m.is_default, m.signature, m.telnyx_inbox_id,
-		       m.created_at, m.updated_at,
+		       m.assigned_email, m.is_shared, m.shared_access_mode, m.is_catch_all, m.is_default,
+		       m.signature, m.telnyx_inbox_id, m.created_at, m.updated_at,
+		       CASE
+		         WHEN m.is_shared = FALSE AND m.owner_user_id = $1::uuid THEN 'owner'
+		         WHEN EXISTS (SELECT 1 FROM core.mailbox_members mm WHERE mm.mailbox_id = m.id AND mm.user_id = $1::uuid)
+		           THEN (SELECT mm.role FROM core.mailbox_members mm WHERE mm.mailbox_id = m.id AND mm.user_id = $1::uuid LIMIT 1)
+		         WHEN m.is_shared = TRUE AND m.shared_access_mode = 'all_users' THEN 'send'
+		         ELSE ''
+		       END AS access_role,
 		       (SELECT count(*) FROM core.threads t
 		        WHERE t.mailbox_id = m.id AND t.folder = 'inbox' AND t.snoozed_until IS NULL AND t.unread_count > 0) AS unread_count
 		FROM core.mailboxes m
-		WHERE m.owner_user_id = $1::uuid
-		   OR m.is_shared = TRUE
-		   OR EXISTS (SELECT 1 FROM core.mailbox_members mm WHERE mm.mailbox_id = m.id AND mm.user_id = $1::uuid)
-		ORDER BY m.is_default DESC, m.is_shared ASC, m.address ASC
+		WHERE `+pgMailboxAccessClause+`
+		ORDER BY m.is_shared ASC, m.is_default DESC, m.address ASC
 	`, userID)
 	if err != nil {
 		return nil, err
@@ -49,8 +60,8 @@ func (s *PostgresStore) ListUserMailboxes(ctx context.Context, userID string) ([
 	for rows.Next() {
 		var m Mailbox
 		if err := rows.Scan(&m.ID, &m.Address, &m.DisplayName, &m.OwnerUserID,
-			&m.IsShared, &m.IsCatchAll, &m.IsDefault, &m.Signature, &m.TelnyxInboxID,
-			&m.CreatedAt, &m.UpdatedAt, &m.UnreadCount); err != nil {
+			&m.AssignedEmail, &m.IsShared, &m.SharedAccessMode, &m.IsCatchAll, &m.IsDefault,
+			&m.Signature, &m.TelnyxInboxID, &m.CreatedAt, &m.UpdatedAt, &m.AccessRole, &m.UnreadCount); err != nil {
 			return nil, err
 		}
 		out = append(out, &m)
@@ -58,21 +69,74 @@ func (s *PostgresStore) ListUserMailboxes(ctx context.Context, userID string) ([
 	return out, rows.Err()
 }
 
+func (s *PostgresStore) ListAllMailboxes(ctx context.Context) ([]*Mailbox, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT m.id::text, m.address, m.display_name, coalesce(m.owner_user_id::text, ''),
+		       coalesce(u.email, ''), coalesce(u.display_name, ''), m.assigned_email,
+		       m.is_shared, m.shared_access_mode, m.is_catch_all, m.is_default,
+		       m.signature, m.telnyx_inbox_id, m.created_at, m.updated_at
+		FROM core.mailboxes m
+		LEFT JOIN auth.users u ON u.id = m.owner_user_id
+		ORDER BY m.is_shared DESC, m.address ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Mailbox
+	byID := make(map[string]*Mailbox)
+	for rows.Next() {
+		var m Mailbox
+		if err := rows.Scan(&m.ID, &m.Address, &m.DisplayName, &m.OwnerUserID,
+			&m.OwnerEmail, &m.OwnerName, &m.AssignedEmail,
+			&m.IsShared, &m.SharedAccessMode, &m.IsCatchAll, &m.IsDefault,
+			&m.Signature, &m.TelnyxInboxID, &m.CreatedAt, &m.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &m)
+		byID[m.ID] = &m
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	mrows, err := s.pool.Query(ctx, `
+		SELECT mm.mailbox_id::text, mm.user_id::text, coalesce(u.email, ''), coalesce(u.display_name, ''), mm.role, mm.created_at
+		FROM core.mailbox_members mm
+		LEFT JOIN auth.users u ON u.id = mm.user_id
+		ORDER BY lower(coalesce(u.email, '')), mm.user_id
+	`)
+	if err == nil {
+		for mrows.Next() {
+			var mm MailboxMember
+			if mrows.Scan(&mm.MailboxID, &mm.UserID, &mm.Email, &mm.DisplayName, &mm.Role, &mm.CreatedAt) == nil {
+				if mb, ok := byID[mm.MailboxID]; ok {
+					mb.Members = append(mb.Members, mm)
+				}
+			}
+		}
+		mrows.Close()
+	}
+	return out, nil
+}
+
 func (s *PostgresStore) GetMailbox(ctx context.Context, id string) (*Mailbox, error) {
 	var m Mailbox
 	err := s.pool.QueryRow(ctx, `
 		SELECT id::text, address, display_name, coalesce(owner_user_id::text, ''),
-		       is_shared, is_catch_all, is_default, signature, telnyx_inbox_id,
-		       created_at, updated_at
+		       assigned_email, is_shared, shared_access_mode, is_catch_all, is_default,
+		       signature, telnyx_inbox_id, created_at, updated_at
 		FROM core.mailboxes WHERE id = $1::uuid
 	`, id).Scan(&m.ID, &m.Address, &m.DisplayName, &m.OwnerUserID,
-		&m.IsShared, &m.IsCatchAll, &m.IsDefault, &m.Signature, &m.TelnyxInboxID,
-		&m.CreatedAt, &m.UpdatedAt)
+		&m.AssignedEmail, &m.IsShared, &m.SharedAccessMode, &m.IsCatchAll, &m.IsDefault,
+		&m.Signature, &m.TelnyxInboxID, &m.CreatedAt, &m.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
+	}
+	if m.IsShared {
+		m.Members, _ = s.ListMailboxMembers(ctx, m.ID)
 	}
 	return &m, nil
 }
@@ -81,12 +145,12 @@ func (s *PostgresStore) GetMailboxByAddress(ctx context.Context, address string)
 	var m Mailbox
 	err := s.pool.QueryRow(ctx, `
 		SELECT id::text, address, display_name, coalesce(owner_user_id::text, ''),
-		       is_shared, is_catch_all, is_default, signature, telnyx_inbox_id,
-		       created_at, updated_at
+		       assigned_email, is_shared, shared_access_mode, is_catch_all, is_default,
+		       signature, telnyx_inbox_id, created_at, updated_at
 		FROM core.mailboxes WHERE lower(address) = lower($1)
 	`, strings.TrimSpace(address)).Scan(&m.ID, &m.Address, &m.DisplayName, &m.OwnerUserID,
-		&m.IsShared, &m.IsCatchAll, &m.IsDefault, &m.Signature, &m.TelnyxInboxID,
-		&m.CreatedAt, &m.UpdatedAt)
+		&m.AssignedEmail, &m.IsShared, &m.SharedAccessMode, &m.IsCatchAll, &m.IsDefault,
+		&m.Signature, &m.TelnyxInboxID, &m.CreatedAt, &m.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -100,13 +164,13 @@ func (s *PostgresStore) GetCatchAllMailbox(ctx context.Context) (*Mailbox, error
 	var m Mailbox
 	err := s.pool.QueryRow(ctx, `
 		SELECT id::text, address, display_name, coalesce(owner_user_id::text, ''),
-		       is_shared, is_catch_all, is_default, signature, telnyx_inbox_id,
-		       created_at, updated_at
+		       assigned_email, is_shared, shared_access_mode, is_catch_all, is_default,
+		       signature, telnyx_inbox_id, created_at, updated_at
 		FROM core.mailboxes WHERE is_catch_all = TRUE
 		ORDER BY created_at ASC LIMIT 1
 	`).Scan(&m.ID, &m.Address, &m.DisplayName, &m.OwnerUserID,
-		&m.IsShared, &m.IsCatchAll, &m.IsDefault, &m.Signature, &m.TelnyxInboxID,
-		&m.CreatedAt, &m.UpdatedAt)
+		&m.AssignedEmail, &m.IsShared, &m.SharedAccessMode, &m.IsCatchAll, &m.IsDefault,
+		&m.Signature, &m.TelnyxInboxID, &m.CreatedAt, &m.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -123,26 +187,41 @@ func (s *PostgresStore) CreateMailbox(ctx context.Context, m *Mailbox) (*Mailbox
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	ownerID := m.OwnerUserID
+	assignedEmail := strings.ToLower(strings.TrimSpace(m.AssignedEmail))
+	isDefault := m.IsDefault
+	if m.IsShared {
+		ownerID = ""
+		assignedEmail = ""
+		isDefault = false
+	}
+	accessMode := normalizeSharedAccessMode(m.SharedAccessMode)
+
 	if m.IsCatchAll {
 		if _, err := tx.Exec(ctx, `UPDATE core.mailboxes SET is_catch_all = FALSE WHERE is_catch_all = TRUE`); err != nil {
 			return nil, err
 		}
 	}
-	if m.IsDefault && m.OwnerUserID != "" {
-		if _, err := tx.Exec(ctx, `UPDATE core.mailboxes SET is_default = FALSE WHERE owner_user_id = $1::uuid`, m.OwnerUserID); err != nil {
+	if isDefault && ownerID != "" {
+		if _, err := tx.Exec(ctx, `UPDATE core.mailboxes SET is_default = FALSE WHERE is_shared = FALSE AND owner_user_id = $1::uuid`, ownerID); err != nil {
 			return nil, err
 		}
 	}
 	var out Mailbox
 	err = tx.QueryRow(ctx, `
-		INSERT INTO core.mailboxes (address, display_name, owner_user_id, is_shared, is_catch_all, is_default, signature, telnyx_inbox_id)
-		VALUES (lower($1), $2, NULLIF($3, '')::uuid, $4, $5, $6, $7, $8)
+		INSERT INTO core.mailboxes (
+			address, display_name, owner_user_id, assigned_email, is_shared, shared_access_mode,
+			is_catch_all, is_default, signature, telnyx_inbox_id
+		)
+		VALUES (lower($1), $2, NULLIF($3, '')::uuid, $4, $5, $6, $7, $8, $9, $10)
 		RETURNING id::text, address, display_name, coalesce(owner_user_id::text, ''),
-		          is_shared, is_catch_all, is_default, signature, telnyx_inbox_id, created_at, updated_at
-	`, strings.TrimSpace(m.Address), m.DisplayName, m.OwnerUserID, m.IsShared, m.IsCatchAll, m.IsDefault, m.Signature, m.TelnyxInboxID).
+		          assigned_email, is_shared, shared_access_mode, is_catch_all, is_default,
+		          signature, telnyx_inbox_id, created_at, updated_at
+	`, strings.TrimSpace(m.Address), m.DisplayName, ownerID, assignedEmail, m.IsShared, accessMode,
+		m.IsCatchAll, isDefault, m.Signature, m.TelnyxInboxID).
 		Scan(&out.ID, &out.Address, &out.DisplayName, &out.OwnerUserID,
-			&out.IsShared, &out.IsCatchAll, &out.IsDefault, &out.Signature, &out.TelnyxInboxID,
-			&out.CreatedAt, &out.UpdatedAt)
+			&out.AssignedEmail, &out.IsShared, &out.SharedAccessMode, &out.IsCatchAll, &out.IsDefault,
+			&out.Signature, &out.TelnyxInboxID, &out.CreatedAt, &out.UpdatedAt)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return nil, ErrConflict
@@ -162,29 +241,43 @@ func (s *PostgresStore) UpdateMailbox(ctx context.Context, m *Mailbox) (*Mailbox
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	ownerID := m.OwnerUserID
+	assignedEmail := strings.ToLower(strings.TrimSpace(m.AssignedEmail))
+	isDefault := m.IsDefault
+	if m.IsShared {
+		ownerID = ""
+		assignedEmail = ""
+		isDefault = false
+	}
+	accessMode := normalizeSharedAccessMode(m.SharedAccessMode)
+
 	if m.IsCatchAll {
 		if _, err := tx.Exec(ctx, `UPDATE core.mailboxes SET is_catch_all = FALSE WHERE is_catch_all = TRUE AND id <> $1::uuid`, m.ID); err != nil {
 			return nil, err
 		}
 	}
-	if m.IsDefault && m.OwnerUserID != "" {
-		if _, err := tx.Exec(ctx, `UPDATE core.mailboxes SET is_default = FALSE WHERE owner_user_id = $1::uuid AND id <> $2::uuid`, m.OwnerUserID, m.ID); err != nil {
+	if isDefault && ownerID != "" {
+		if _, err := tx.Exec(ctx, `UPDATE core.mailboxes SET is_default = FALSE WHERE is_shared = FALSE AND owner_user_id = $1::uuid AND id <> $2::uuid`, ownerID, m.ID); err != nil {
 			return nil, err
 		}
 	}
 	var out Mailbox
 	err = tx.QueryRow(ctx, `
 		UPDATE core.mailboxes
-		SET display_name = $2, signature = $3, is_shared = $4, is_catch_all = $5,
-		    is_default = $6, telnyx_inbox_id = CASE WHEN $7 <> '' THEN $7 ELSE telnyx_inbox_id END,
+		SET display_name = $2, signature = $3, is_shared = $4, shared_access_mode = $5,
+		    is_catch_all = $6, is_default = $7,
+		    owner_user_id = NULLIF($8, '')::uuid, assigned_email = $9,
+		    telnyx_inbox_id = CASE WHEN $10 <> '' THEN $10 ELSE telnyx_inbox_id END,
 		    updated_at = now()
 		WHERE id = $1::uuid
 		RETURNING id::text, address, display_name, coalesce(owner_user_id::text, ''),
-		          is_shared, is_catch_all, is_default, signature, telnyx_inbox_id, created_at, updated_at
-	`, m.ID, m.DisplayName, m.Signature, m.IsShared, m.IsCatchAll, m.IsDefault, m.TelnyxInboxID).
+		          assigned_email, is_shared, shared_access_mode, is_catch_all, is_default,
+		          signature, telnyx_inbox_id, created_at, updated_at
+	`, m.ID, m.DisplayName, m.Signature, m.IsShared, accessMode,
+		m.IsCatchAll, isDefault, ownerID, assignedEmail, m.TelnyxInboxID).
 		Scan(&out.ID, &out.Address, &out.DisplayName, &out.OwnerUserID,
-			&out.IsShared, &out.IsCatchAll, &out.IsDefault, &out.Signature, &out.TelnyxInboxID,
-			&out.CreatedAt, &out.UpdatedAt)
+			&out.AssignedEmail, &out.IsShared, &out.SharedAccessMode, &out.IsCatchAll, &out.IsDefault,
+			&out.Signature, &out.TelnyxInboxID, &out.CreatedAt, &out.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -193,6 +286,9 @@ func (s *PostgresStore) UpdateMailbox(ctx context.Context, m *Mailbox) (*Mailbox
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
+	}
+	if out.IsShared {
+		out.Members, _ = s.ListMailboxMembers(ctx, out.ID)
 	}
 	return &out, nil
 }
@@ -208,27 +304,160 @@ func (s *PostgresStore) DeleteMailbox(ctx context.Context, id string) error {
 	return nil
 }
 
+func (s *PostgresStore) BindPreassignedMailboxes(ctx context.Context, userID, email string) (int, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if userID == "" || email == "" {
+		return 0, nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE core.mailboxes
+		SET owner_user_id = $1::uuid, assigned_email = '', updated_at = now()
+		WHERE is_shared = FALSE AND owner_user_id IS NULL AND lower(assigned_email) = lower($2)
+	`, userID, email)
+	if err != nil {
+		return 0, err
+	}
+	bound := int(tag.RowsAffected())
+	if bound > 0 {
+		var hasDefault bool
+		_ = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM core.mailboxes WHERE is_shared = FALSE AND owner_user_id = $1::uuid AND is_default = TRUE)`, userID).Scan(&hasDefault)
+		if !hasDefault {
+			_, _ = tx.Exec(ctx, `
+				UPDATE core.mailboxes
+				SET is_default = TRUE, updated_at = now()
+				WHERE id = (
+					SELECT id FROM core.mailboxes
+					WHERE is_shared = FALSE AND owner_user_id = $1::uuid
+					ORDER BY created_at ASC LIMIT 1
+				)
+			`, userID)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return bound, nil
+}
+
 func (s *PostgresStore) UserHasMailboxAccess(ctx context.Context, userID, mailboxID string) (bool, error) {
-	var ok bool
+	role, err := s.UserMailboxRole(ctx, userID, mailboxID)
+	return role != "", err
+}
+
+func (s *PostgresStore) UserMailboxRole(ctx context.Context, userID, mailboxID string) (string, error) {
+	var role string
 	err := s.pool.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM core.mailboxes m
-			WHERE m.id = $2::uuid
-			  AND (m.owner_user_id = $1::uuid
-			       OR m.is_shared = TRUE
-			       OR EXISTS (SELECT 1 FROM core.mailbox_members mm WHERE mm.mailbox_id = m.id AND mm.user_id = $1::uuid))
-		)
-	`, userID, mailboxID).Scan(&ok)
-	return ok, err
+		SELECT CASE
+			WHEN m.is_shared = FALSE AND m.owner_user_id = $1::uuid THEN 'owner'
+			WHEN m.is_shared = TRUE AND EXISTS (SELECT 1 FROM core.mailbox_members mm WHERE mm.mailbox_id = m.id AND mm.user_id = $1::uuid)
+				THEN (SELECT mm.role FROM core.mailbox_members mm WHERE mm.mailbox_id = m.id AND mm.user_id = $1::uuid LIMIT 1)
+			WHEN m.is_shared = TRUE AND m.shared_access_mode = 'all_users' THEN 'send'
+			ELSE ''
+		END
+		FROM core.mailboxes m
+		WHERE m.id = $2::uuid
+	`, userID, mailboxID).Scan(&role)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return role, err
+}
+
+func (s *PostgresStore) ListMailboxMembers(ctx context.Context, mailboxID string) ([]MailboxMember, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT mm.mailbox_id::text, mm.user_id::text, coalesce(u.email, ''), coalesce(u.display_name, ''), mm.role, mm.created_at
+		FROM core.mailbox_members mm
+		LEFT JOIN auth.users u ON u.id = mm.user_id
+		WHERE mm.mailbox_id = $1::uuid
+		ORDER BY lower(coalesce(u.email, '')), mm.user_id
+	`, mailboxID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MailboxMember
+	for rows.Next() {
+		var mm MailboxMember
+		if err := rows.Scan(&mm.MailboxID, &mm.UserID, &mm.Email, &mm.DisplayName, &mm.Role, &mm.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, mm)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) SetMailboxMembers(ctx context.Context, mailboxID string, members []MailboxMember) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM core.mailboxes WHERE id = $1::uuid)`, mailboxID).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return ErrNotFound
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM core.mailbox_members WHERE mailbox_id = $1::uuid`, mailboxID); err != nil {
+		return err
+	}
+	for _, mm := range members {
+		uid := strings.TrimSpace(mm.UserID)
+		if uid == "" {
+			continue
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO core.mailbox_members (mailbox_id, user_id, role)
+			VALUES ($1::uuid, $2::uuid, $3)
+			ON CONFLICT (mailbox_id, user_id) DO UPDATE SET role = EXCLUDED.role
+		`, mailboxID, uid, normalizeMemberRole(mm.Role)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *PostgresStore) ListDirectoryUsers(ctx context.Context) ([]DirectoryUser, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id::text, email, display_name, role, active
+		FROM auth.users
+		WHERE active = TRUE
+		ORDER BY lower(display_name) ASC, lower(email) ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DirectoryUser
+	for rows.Next() {
+		var u DirectoryUser
+		if err := rows.Scan(&u.ID, &u.Email, &u.DisplayName, &u.Role, &u.Active); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
 }
 
 func (s *PostgresStore) ListMailboxUserIDs(ctx context.Context, mailboxID string) ([]string, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id::text FROM auth.users
 		WHERE active = TRUE AND (
-			id IN (SELECT owner_user_id FROM core.mailboxes WHERE id = $1::uuid AND owner_user_id IS NOT NULL)
-			OR id IN (SELECT user_id FROM core.mailbox_members WHERE mailbox_id = $1::uuid)
-			OR EXISTS (SELECT 1 FROM core.mailboxes WHERE id = $1::uuid AND is_shared = TRUE)
+			id IN (SELECT owner_user_id FROM core.mailboxes WHERE id = $1::uuid AND is_shared = FALSE AND owner_user_id IS NOT NULL)
+			OR id IN (
+				SELECT mm.user_id FROM core.mailbox_members mm
+				JOIN core.mailboxes m ON m.id = mm.mailbox_id
+				WHERE mm.mailbox_id = $1::uuid AND m.is_shared = TRUE
+			)
+			OR EXISTS (SELECT 1 FROM core.mailboxes WHERE id = $1::uuid AND is_shared = TRUE AND shared_access_mode = 'all_users')
 		)
 	`, mailboxID)
 	if err != nil {
@@ -310,9 +539,7 @@ func (s *PostgresStore) ListThreads(ctx context.Context, f ThreadListFilter) ([]
 	}
 	ps := ParseSearchQuery(f.Query)
 
-	conds := []string{
-		`(m.owner_user_id = $1::uuid OR m.is_shared = TRUE OR EXISTS (SELECT 1 FROM core.mailbox_members mm WHERE mm.mailbox_id = m.id AND mm.user_id = $1::uuid))`,
-	}
+	conds := []string{pgMailboxAccessClause}
 	args := []any{f.UserID}
 	argIdx := 2
 	addArg := func(v any) string {
@@ -475,7 +702,7 @@ func (s *PostgresStore) GetFolderCounts(ctx context.Context, userID, mailboxID s
 			count(*) FILTER (WHERE t.folder = 'trash')
 		FROM core.threads t
 		JOIN core.mailboxes m ON m.id = t.mailbox_id
-		WHERE (m.owner_user_id = $1::uuid OR m.is_shared = TRUE OR EXISTS (SELECT 1 FROM core.mailbox_members mm WHERE mm.mailbox_id = m.id AND mm.user_id = $1::uuid))
+		WHERE ` + pgMailboxAccessClause + `
 		%s
 	`, mbFilter), args...).Scan(
 		&fc.Inbox, &fc.InboxUnread, &fc.Starred, &fc.Snoozed, &fc.Sent, &fc.Drafts, &fc.All, &fc.Spam, &fc.Trash,
@@ -488,7 +715,7 @@ func (s *PostgresStore) GetFolderCounts(ctx context.Context, userID, mailboxID s
 		SELECT t.mailbox_id::text, count(*)
 		FROM core.threads t
 		JOIN core.mailboxes m ON m.id = t.mailbox_id
-		WHERE (m.owner_user_id = $1::uuid OR m.is_shared = TRUE OR EXISTS (SELECT 1 FROM core.mailbox_members mm WHERE mm.mailbox_id = m.id AND mm.user_id = $1::uuid))
+		WHERE `+pgMailboxAccessClause+`
 		  AND t.folder = 'inbox' AND t.snoozed_until IS NULL AND t.unread_count > 0
 		GROUP BY t.mailbox_id
 	`, userID)

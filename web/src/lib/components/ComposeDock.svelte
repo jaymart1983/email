@@ -23,15 +23,25 @@
 
   let { mailboxes, contacts, initialDraft, undoDelaySeconds, onClose, onSent, onSavedDraft }: Props = $props();
 
-  const defaultMb = mailboxes.find((m) => m.is_default) || mailboxes[0];
-  let mailboxId = $state(initialDraft?.mailboxId || defaultMb?.id || '');
+  const sendableMailboxes = $derived(mailboxes.filter((m) => m.access_role !== 'read'));
+  let mailboxId = $state(
+    initialDraft?.mailboxId && mailboxes.find((m) => m.id === initialDraft.mailboxId)?.access_role !== 'read'
+      ? initialDraft.mailboxId
+      : (mailboxes.find((m) => !m.is_shared && m.is_default && m.access_role !== 'read') ||
+          mailboxes.find((m) => m.access_role !== 'read'))?.id || ''
+  );
   let draftId = $state(initialDraft?.draftId || '');
   let toRaw = $state(initialDraft?.to || '');
   let ccRaw = $state(initialDraft?.cc || '');
   let bccRaw = $state('');
   let showCcBcc = $state(Boolean(initialDraft?.cc));
   let subject = $state(initialDraft?.subject || '');
-  let body = $state(initialDraft?.body ?? (defaultMb?.signature ? `\n\n-- \n${defaultMb.signature}` : ''));
+  let body = $state(
+    initialDraft?.body ??
+      ((mailboxes.find((m) => m.id === mailboxId)?.signature
+        ? `\n\n-- \n${mailboxes.find((m) => m.id === mailboxId)?.signature}`
+        : ''))
+  );
   let attachments = $state<Attachment[]>([]);
   let showSchedule = $state(false);
   let scheduledAt = $state('');
@@ -150,7 +160,7 @@
       <div class="field-row">
         <label for="compose-from">From</label>
         <select id="compose-from" bind:value={mailboxId}>
-          {#each mailboxes as mb (mb.id)}
+          {#each sendableMailboxes as mb (mb.id)}
             <option value={mb.id}>
               {mb.display_name ? `${mb.display_name} <${mb.address}>` : mb.address}{mb.is_shared ? ' (Shared)' : ''}
             </option>

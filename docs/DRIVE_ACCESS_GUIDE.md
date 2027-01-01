@@ -13,9 +13,9 @@
 ## 2. UI Routes & Capabilities
 | Route | Purpose |
 |---|---|
-| `/` | Gmail-style inbox workspace (threads, labels, stars, snooze, undo-send, attachments, split reader, AI summary & smart drafts, keyboard shortcuts `?`, live SSE) |
+| `/` | Gmail-style inbox workspace (first-sign-in personal `@<domain>` alias onboarding, separated My Mailboxes & Shared Mailboxes sidebar, threads, labels, stars, snooze, undo-send, attachments, split reader, AI summary & smart drafts, keyboard shortcuts `?`, live SSE) |
 | `/assistant` | Conversational AI email assistant (`pkg/aithread`) |
-| `/settings` | Personal & shared `@<domain>` mailboxes, catch-all toggle, filter rules, Light/Dark/Accent themes, Undo-Send delay, PWA Web Push notifications, Connected AI & MCP Clients, PATs |
+| `/settings` | Personal `@<domain>` aliases, Admin shared mailboxes (`All Users` vs `Specific Users Only` with `read`/`send`/`manage` permissions), Admin ownership reassignment & email pre-assignment, catch-all toggle, filter rules, Light/Dark/Accent themes, Undo-Send delay, PWA Web Push notifications, Connected AI & MCP Clients, PATs |
 
 ## 3. Mobile & Desktop PWA Installation
 - **iOS Safari:** Open `https://email.<domain>` → Share → **Add to Home Screen**.

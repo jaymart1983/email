@@ -10,6 +10,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -26,8 +27,10 @@ import (
 )
 
 type mockTransport struct {
-	mu   sync.Mutex
-	sent []OutboundMailRequest
+	mu            sync.Mutex
+	sent          []OutboundMailRequest
+	inboxMessages map[string][]TelnyxWebhookPayload
+	listCalls     int
 }
 
 func (m *mockTransport) Name() string { return "mock" }
@@ -38,6 +41,15 @@ func (m *mockTransport) Send(_ context.Context, req OutboundMailRequest) (string
 	return "tx_" + strconv.Itoa(len(m.sent)), nil
 }
 func (m *mockTransport) CreateInbox(_ context.Context, _, _ string) (string, error) { return "", nil }
+func (m *mockTransport) ListInboxMessages(_ context.Context, inboxID string, _ int) ([]TelnyxWebhookPayload, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.listCalls++
+	if m.inboxMessages == nil {
+		return nil, nil
+	}
+	return append([]TelnyxWebhookPayload(nil), m.inboxMessages[inboxID]...), nil
+}
 func (m *mockTransport) FetchSafeURL(_ context.Context, _ string, _ int64) ([]byte, string, error) {
 	return nil, "", nil
 }
@@ -788,5 +800,388 @@ func TestPasskeyTOTPAndInviteAuthConfig(t *testing.T) {
 	mux.ServeHTTP(invRec, invReq)
 	if invRec.Code != http.StatusOK || sentInviteTo != "member@example.test" || !strings.Contains(sentInviteBody, "https://email.example.test/?auth_action=invite") {
 		t.Fatalf("POST /api/auth/invite status=%d to=%q body=%s emailBody=%q", invRec.Code, sentInviteTo, invRec.Body.String(), sentInviteBody)
+	}
+}
+
+func TestPerUserIsolationOnboardingPreAssignAndSharedPermissions(t *testing.T) {
+	ctx := context.Background()
+	cfg, err := config.Load(func(k string) (string, bool) {
+		m := map[string]string{
+			"APP_SLUG":            "email",
+			"APP_NAME":            "Email",
+			"APP_PUBLIC_ORIGIN":    "https://email.example.test",
+			"APP_SESSION_KEY":      strings.Repeat("p", 32),
+			"GOOGLE_CLIENT_ID":     "test-client-id",
+			"GOOGLE_CLIENT_SECRET": "test-client-secret",
+			"AUTH_ALLOWED_EMAILS":  "alice@example.org,bob@example.org,carol@example.org",
+			"AUTH_ADMIN_EMAILS":   "alice@example.org",
+		}
+		v, ok := m[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authStore := auth.NewMemoryStore()
+	authSvc := auth.NewService(cfg, authStore, nil)
+	mcpSrv := mcp.NewServer(cfg, mcp.NewMemoryStore(), authSvc, authStore)
+	mt := &mockTransport{}
+	svc := NewService(Options{
+		EmailDomain: "example.test",
+		Store:       NewMemoryStore(),
+		AuthStore:   authStore,
+		Transport:   mt,
+	})
+	mux := http.NewServeMux()
+	authSvc.RegisterRoutes(mux)
+	mcpSrv.RegisterRoutes(mux)
+	Register(mux, authSvc, authStore, mcpSrv, svc, "", false)
+
+	// Configure trusted SSO handoff helper to mint real authenticated cookies for multiple users.
+	trustedIssuer := "https://hub.example.test"
+	signer, err := auth.NewSSOSigner(trustedIssuer, []byte(strings.Repeat("s", 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksSrv := httptest.NewServer(http.HandlerFunc(signer.HandleJWKS))
+	defer jwksSrv.Close()
+	verifier := auth.NewSSOVerifier(cfg.PublicOrigin, []string{trustedIssuer}, auth.NewMemoryJTIStore(), jwksSrv.Client())
+	verifier.SetIssuerJWKSURL(trustedIssuer, jwksSrv.URL)
+	authSvc.SetSSOVerifier(verifier)
+
+	loginAs := func(sub, email, name string) (*http.Cookie, *auth.User) {
+		t.Helper()
+		tok, err := signer.MintHandoffToken(cfg.PublicOrigin, sub, email, name, 30*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/auth/sso/handoff?token="+url.QueryEscape(tok), nil))
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("handoff for %s failed: %d %s", email, rec.Code, rec.Body.String())
+		}
+		var cookie *http.Cookie
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == cfg.SessionCookieName() {
+				cookie = c
+				break
+			}
+		}
+		if cookie == nil {
+			t.Fatalf("missing session cookie for %s", email)
+		}
+		u, err := authStore.GetUserByEmail(ctx, email)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cookie, u
+	}
+
+	doJSON := func(cookie *http.Cookie, method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	aliceCookie, aliceUser := loginAs("sub-alice", "alice@example.org", "Alice One")
+	bobCookie, bobUser := loginAs("sub-bob", "bob@example.org", "Bob Two")
+
+	// 1. First-sign-in onboarding: Alice gets needs_onboarding=true, zero auto-created personal mailboxes.
+	bootA := doJSON(aliceCookie, http.MethodGet, "/api/mail/bootstrap", "")
+	if bootA.Code != http.StatusOK {
+		t.Fatalf("alice bootstrap failed: %d %s", bootA.Code, bootA.Body.String())
+	}
+	var bootRespA struct {
+		NeedsOnboarding bool       `json:"needs_onboarding"`
+		SuggestedAlias  string     `json:"suggested_alias"`
+		Mailboxes       []*Mailbox `json:"mailboxes"`
+	}
+	if err := json.Unmarshal(bootA.Body.Bytes(), &bootRespA); err != nil {
+		t.Fatal(err)
+	}
+	if !bootRespA.NeedsOnboarding || len(bootRespA.Mailboxes) != 0 || bootRespA.SuggestedAlias != "alice" {
+		t.Fatalf("expected onboarding prompt for alice, got %+v", bootRespA)
+	}
+
+	// Live availability check works and catches invalid syntax.
+	chkOk := doJSON(aliceCookie, http.MethodGet, "/api/mail/mailboxes/check?alias=alice", "")
+	var chk AliasAvailability
+	if chkOk.Code != http.StatusOK || json.Unmarshal(chkOk.Body.Bytes(), &chk) != nil || !chk.Valid || !chk.Available || chk.Address != "alice@example.test" {
+		t.Fatalf("unexpected check response: %d %s", chkOk.Code, chkOk.Body.String())
+	}
+
+	// Alice claims alice@example.test; duplicate claim by Bob must return 409 Conflict.
+	onboardA := doJSON(aliceCookie, http.MethodPost, "/api/mail/mailboxes/onboard", `{"alias":"alice","display_name":"Alice"}`)
+	if onboardA.Code != http.StatusCreated {
+		t.Fatalf("alice onboard failed: %d %s", onboardA.Code, onboardA.Body.String())
+	}
+	var aliceMB Mailbox
+	_ = json.Unmarshal(onboardA.Body.Bytes(), &aliceMB)
+	if aliceMB.Address != "alice@example.test" || !aliceMB.IsDefault || aliceMB.OwnerUserID != aliceUser.ID {
+		t.Fatalf("unexpected alice mailbox: %+v", aliceMB)
+	}
+
+	chkTaken := doJSON(bobCookie, http.MethodGet, "/api/mail/mailboxes/check?alias=alice", "")
+	_ = json.Unmarshal(chkTaken.Body.Bytes(), &chk)
+	if chk.Available {
+		t.Fatalf("expected alice@example.test to be unavailable")
+	}
+	dupBob := doJSON(bobCookie, http.MethodPost, "/api/mail/mailboxes/onboard", `{"alias":"alice","display_name":"Bob"}`)
+	if dupBob.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate alias claim, got %d", dupBob.Code)
+	}
+
+	// Bob claims bob@example.test.
+	onboardB := doJSON(bobCookie, http.MethodPost, "/api/mail/mailboxes/onboard", `{"alias":"bob","display_name":"Bob"}`)
+	if onboardB.Code != http.StatusCreated {
+		t.Fatalf("bob onboard failed: %d %s", onboardB.Code, onboardB.Body.String())
+	}
+	var bobMB Mailbox
+	_ = json.Unmarshal(onboardB.Body.Bytes(), &bobMB)
+
+	// 2. Strict Per-User Isolation: Bob's personal thread is invisible even to Admin Alice, and Alice's is invisible to Bob.
+	bobSent := doJSON(bobCookie, http.MethodPost, "/api/mail/messages", `{"to":[{"email":"friend@example.net"}],"subject":"Bob Private Note","text_body":"Top secret"}`)
+	if bobSent.Code != http.StatusCreated {
+		t.Fatalf("bob send failed: %d %s", bobSent.Code, bobSent.Body.String())
+	}
+	var bobSentResp struct {
+		Thread Thread `json:"thread"`
+	}
+	_ = json.Unmarshal(bobSent.Body.Bytes(), &bobSentResp)
+
+	// Admin Alice cannot view Bob's personal thread or send from Bob's personal mailbox.
+	if rec := doJSON(aliceCookie, http.MethodGet, "/api/mail/threads/"+bobSentResp.Thread.ID, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("admin alice must NOT read bob private thread, got %d", rec.Code)
+	}
+	if rec := doJSON(aliceCookie, http.MethodPost, "/api/mail/messages", `{"mailbox_id":"`+bobMB.ID+`","to":[{"email":"x@example.net"}],"subject":"Impersonate","text_body":"nope"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("admin alice must NOT send from bob private mailbox, got %d", rec.Code)
+	}
+	// Bob cannot access admin mailbox management endpoint.
+	if rec := doJSON(bobCookie, http.MethodGet, "/api/mail/admin/mailboxes", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin bob must get 403 on /api/mail/admin/mailboxes, got %d", rec.Code)
+	}
+
+	// 3. Admin Pre-Assignment: Alice pre-assigns carol@example.test to carol@example.org BEFORE Carol ever signs in.
+	preRec := doJSON(aliceCookie, http.MethodPost, "/api/mail/mailboxes", `{"address":"carol","display_name":"Carol","is_shared":false,"assigned_email":"carol@example.org"}`)
+	if preRec.Code != http.StatusCreated {
+		t.Fatalf("admin pre-assign failed: %d %s", preRec.Code, preRec.Body.String())
+	}
+	var preMB Mailbox
+	_ = json.Unmarshal(preRec.Body.Bytes(), &preMB)
+	if preMB.OwnerUserID != "" || preMB.AssignedEmail != "carol@example.org" {
+		t.Fatalf("expected pre-assigned unassigned mailbox, got %+v", preMB)
+	}
+
+	// Carol signs in for the first time -> automatically bound, needs_onboarding=false!
+	carolCookie, carolUser := loginAs("sub-carol", "carol@example.org", "Carol Three")
+	bootC := doJSON(carolCookie, http.MethodGet, "/api/mail/bootstrap", "")
+	var bootRespC struct {
+		NeedsOnboarding bool       `json:"needs_onboarding"`
+		Mailboxes       []*Mailbox `json:"mailboxes"`
+	}
+	_ = json.Unmarshal(bootC.Body.Bytes(), &bootRespC)
+	if bootRespC.NeedsOnboarding || len(bootRespC.Mailboxes) != 1 || bootRespC.Mailboxes[0].Address != "carol@example.test" || bootRespC.Mailboxes[0].OwnerUserID != carolUser.ID {
+		t.Fatalf("expected pre-assigned mailbox to auto-bind on Carol first login, got %+v", bootRespC)
+	}
+
+	// 4. Shared Mailboxes: all_users vs selected_users (read / send / manage).
+	// 4a. Create family@example.test with all_users -> visible & sendable for Alice, Bob, and Carol.
+	famRec := doJSON(aliceCookie, http.MethodPost, "/api/mail/mailboxes", `{"address":"family","display_name":"Family","is_shared":true,"shared_access_mode":"all_users"}`)
+	if famRec.Code != http.StatusCreated {
+		t.Fatalf("create all_users shared mailbox failed: %d %s", famRec.Code, famRec.Body.String())
+	}
+	var famMB Mailbox
+	_ = json.Unmarshal(famRec.Body.Bytes(), &famMB)
+	if !famMB.IsShared || famMB.SharedAccessMode != SharedAccessAllUsers {
+		t.Fatalf("unexpected family mailbox: %+v", famMB)
+	}
+	if rec := doJSON(carolCookie, http.MethodPost, "/api/mail/messages", `{"mailbox_id":"`+famMB.ID+`","to":[{"email":"school@example.net"}],"subject":"Family update","text_body":"Hi all"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("carol should send from all_users shared mailbox, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 4b. Create bills@example.test with selected_users -> Alice (manage), Bob (read), Carol (none).
+	billsBody := `{"address":"bills","display_name":"Bills","is_shared":true,"shared_access_mode":"selected_users","members":[{"user_id":"` + aliceUser.ID + `","role":"manage"},{"user_id":"` + bobUser.ID + `","role":"read"}]}`
+	billsRec := doJSON(aliceCookie, http.MethodPost, "/api/mail/mailboxes", billsBody)
+	if billsRec.Code != http.StatusCreated {
+		t.Fatalf("create selected_users shared mailbox failed: %d %s", billsRec.Code, billsRec.Body.String())
+	}
+	var billsMB Mailbox
+	_ = json.Unmarshal(billsRec.Body.Bytes(), &billsMB)
+
+	// Alice posts a thread in bills@example.test.
+	billSend := doJSON(aliceCookie, http.MethodPost, "/api/mail/messages", `{"mailbox_id":"`+billsMB.ID+`","to":[{"email":"utility@example.net"}],"subject":"Water Bill","text_body":"Paid"}`)
+	if billSend.Code != http.StatusCreated {
+		t.Fatalf("alice send from bills failed: %d %s", billSend.Code, billSend.Body.String())
+	}
+	var billSendResp struct {
+		Thread Thread `json:"thread"`
+	}
+	_ = json.Unmarshal(billSend.Body.Bytes(), &billSendResp)
+
+	// Carol is NOT a member -> cannot see bills@example.test or read its thread.
+	if rec := doJSON(carolCookie, http.MethodGet, "/api/mail/threads/"+billSendResp.Thread.ID, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("carol must NOT read selected_users bills thread, got %d", rec.Code)
+	}
+	// Bob has read-only access -> CAN read thread, CANNOT send/reply or delete thread.
+	if rec := doJSON(bobCookie, http.MethodGet, "/api/mail/threads/"+billSendResp.Thread.ID, ""); rec.Code != http.StatusOK {
+		t.Fatalf("bob (read role) should read bills thread, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(bobCookie, http.MethodPost, "/api/mail/messages", `{"mailbox_id":"`+billsMB.ID+`","to":[{"email":"utility@example.net"}],"subject":"Reply","text_body":"Trying"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("bob (read role) must NOT send from bills, got %d", rec.Code)
+	}
+	if rec := doJSON(bobCookie, http.MethodDelete, "/api/mail/threads/"+billSendResp.Thread.ID, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("bob (read role) must NOT delete bills thread, got %d", rec.Code)
+	}
+
+	// Admin upgrades Bob to "send" via PUT /api/mail/mailboxes/{id}/members -> Bob can now send!
+	updMembers := doJSON(aliceCookie, http.MethodPut, "/api/mail/mailboxes/"+billsMB.ID+"/members", `{"members":[{"user_id":"`+aliceUser.ID+`","role":"manage"},{"user_id":"`+bobUser.ID+`","role":"send"}]}`)
+	if updMembers.Code != http.StatusOK {
+		t.Fatalf("update members failed: %d %s", updMembers.Code, updMembers.Body.String())
+	}
+	if rec := doJSON(bobCookie, http.MethodPost, "/api/mail/messages", `{"mailbox_id":"`+billsMB.ID+`","thread_id":"`+billSendResp.Thread.ID+`","to":[{"email":"utility@example.net"}],"subject":"Re: Water Bill","text_body":"Confirmed"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("bob (upgraded to send) should now reply in bills, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Admin Ownership Reassignment: Alice reassigns bob@example.test to Carol -> Bob loses access, Carol gains access!
+	reRec := doJSON(aliceCookie, http.MethodPatch, "/api/mail/mailboxes/"+bobMB.ID, `{"owner_user_id":"`+carolUser.ID+`"}`)
+	if reRec.Code != http.StatusOK {
+		t.Fatalf("admin reassign failed: %d %s", reRec.Code, reRec.Body.String())
+	}
+	if rec := doJSON(bobCookie, http.MethodGet, "/api/mail/threads/"+bobSentResp.Thread.ID, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("bob should lose access after ownership reassignment, got %d", rec.Code)
+	}
+	if rec := doJSON(carolCookie, http.MethodGet, "/api/mail/threads/"+bobSentResp.Thread.ID, ""); rec.Code != http.StatusOK {
+		t.Fatalf("carol should gain access after ownership reassignment, got %d", rec.Code)
+	}
+}
+
+func TestTelnyxWebhookLoggingAndInboxSyncFallback(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+
+	cfg, err := config.Load(func(k string) (string, bool) {
+		m := map[string]string{
+			"APP_SLUG":          "email",
+			"APP_NAME":          "Email",
+			"APP_PUBLIC_ORIGIN": "http://127.0.0.1:8080",
+			"APP_SESSION_KEY":   strings.Repeat("z", 32),
+			"AUTH_DEV_LOGIN":    "1",
+			"TELNYX_PUBLIC_KEY": pubB64,
+		}
+		v, ok := m[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authStore := auth.NewMemoryStore()
+	authSvc := auth.NewService(cfg, authStore, nil)
+	mcpSrv := mcp.NewServer(cfg, mcp.NewMemoryStore(), authSvc, authStore)
+	mt := &mockTransport{
+		inboxMessages: map[string][]TelnyxWebhookPayload{
+			"inbox_123": {
+				{
+					ID:              "tx_missed_1",
+					MessageIDHeader: "<missed-1@sender.test>",
+					Direction:       "inbound",
+					From:            TelnyxAddressOrString{Email: "hello@sender.test", Name: "Sender"},
+					To:              TelnyxAddressList{{Email: "alice@example.test"}},
+					Subject:         "Missed Webhook Email",
+					TextBody:        "Recovered via periodic Telnyx inbox sync!",
+				},
+			},
+		},
+	}
+	svc := NewService(Options{
+		EmailDomain:       "example.test",
+		InboxSyncInterval: time.Millisecond,
+		Store:             NewMemoryStore(),
+		AuthStore:         authStore,
+		Transport:         mt,
+		Logger:            logger,
+	})
+	mux := http.NewServeMux()
+	authSvc.RegisterRoutes(mux)
+	mcpSrv.RegisterRoutes(mux)
+	Register(mux, authSvc, authStore, mcpSrv, svc, pubB64, false)
+
+	ctx := context.Background()
+	user, err := authStore.UpsertUser(ctx, &auth.User{
+		GoogleSub:   "sub-sync",
+		Email:       "alice@example.org",
+		DisplayName: "Alice",
+		Role:        "admin",
+		Active:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mb, err := svc.ClaimPersonalMailbox(ctx, user, "alice", "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mb.TelnyxInboxID = "inbox_123"
+	if _, err := svc.store.UpdateMailbox(ctx, mb); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Invalid signature must return 401 and log cleanly.
+	ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+	badReq := httptest.NewRequest(http.MethodPost, "/webhooks/comms/email", strings.NewReader(`{"data":{"event_type":"email.received"}}`))
+	badReq.Header.Set("telnyx-timestamp", ts)
+	badReq.Header.Set("telnyx-signature-ed25519", base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize)))
+	badRec := httptest.NewRecorder()
+	mux.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", badRec.Code)
+	}
+
+	// 2. Signed unhandled event type returns 200 and logs warning.
+	unhandledRaw := []byte(`{"data":{"id":"ev-9","event_type":"call.initiated","payload":{}}}`)
+	sig := ed25519.Sign(priv, append([]byte(ts+"|"), unhandledRaw...))
+	unhReq := httptest.NewRequest(http.MethodPost, "/webhooks/comms/email", bytes.NewReader(unhandledRaw))
+	unhReq.Header.Set("telnyx-timestamp", ts)
+	unhReq.Header.Set("telnyx-signature-ed25519", base64.StdEncoding.EncodeToString(sig))
+	unhRec := httptest.NewRecorder()
+	mux.ServeHTTP(unhRec, unhReq)
+	if unhRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for unhandled event, got %d", unhRec.Code)
+	}
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, "telnyx webhook rejected: invalid signature") ||
+		!strings.Contains(logs, "telnyx webhook received") ||
+		!strings.Contains(logs, "telnyx webhook unhandled event type") {
+		t.Fatalf("expected webhook logs to capture 401, received, and unhandled events; got:\n%s", logs)
+	}
+
+	// 3. Periodic Telnyx inbox sync recovers missed email and deduplicates on repeat ticks.
+	if err := svc.ProcessBackgroundTicks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	threads, err := svc.store.ListThreads(ctx, ThreadListFilter{UserID: user.ID, Folder: "inbox"})
+	if err != nil || len(threads) != 1 || threads[0].Subject != "Missed Webhook Email" {
+		t.Fatalf("expected 1 recovered thread, got %+v err=%v", threads, err)
+	}
+
+	time.Sleep(2 * time.Millisecond)
+	recovered, err := svc.SyncTelnyxInboxes(ctx)
+	if err != nil || recovered != 0 {
+		t.Fatalf("expected 0 duplicates on second sync, got recovered=%d err=%v", recovered, err)
+	}
+	threadsAfter, _ := svc.store.ListThreads(ctx, ThreadListFilter{UserID: user.ID, Folder: "inbox"})
+	if len(threadsAfter) != 1 || threadsAfter[0].MessageCount != 1 {
+		t.Fatalf("expected deduplicated single message, got %+v", threadsAfter)
 	}
 }

@@ -8,20 +8,59 @@ type Address struct {
 	Name  string `json:"name,omitempty"`
 }
 
+// SharedAccessMode constants control who can access a shared mailbox.
+const (
+	SharedAccessAllUsers      = "all_users"
+	SharedAccessSelectedUsers = "selected_users"
+)
+
+// MailboxRole constants define per-user permissions on a mailbox.
+const (
+	MailboxRoleOwner  = "owner"
+	MailboxRoleManage = "manage"
+	MailboxRoleSend   = "send"
+	MailboxRoleRead   = "read"
+)
+
+// MailboxMember represents an explicit user permission grant on a shared mailbox.
+type MailboxMember struct {
+	MailboxID   string    `json:"mailbox_id,omitempty"`
+	UserID      string    `json:"user_id"`
+	Email       string    `json:"email,omitempty"`
+	DisplayName string    `json:"display_name,omitempty"`
+	Role        string    `json:"role"` // read | send | manage
+	CreatedAt   time.Time `json:"created_at,omitempty"`
+}
+
+// DirectoryUser is a lightweight user entry from auth.users for admin assignment pickers.
+type DirectoryUser struct {
+	ID          string `json:"id"`
+	Email       string `json:"email"`
+	DisplayName string `json:"display_name"`
+	Role        string `json:"role"`
+	Active      bool   `json:"active"`
+}
+
 // Mailbox represents a personal or shared household email address.
 type Mailbox struct {
-	ID            string    `json:"id"`
-	Address       string    `json:"address"`
-	DisplayName   string    `json:"display_name"`
-	OwnerUserID   string    `json:"owner_user_id,omitempty"`
-	IsShared      bool      `json:"is_shared"`
-	IsCatchAll    bool      `json:"is_catch_all"`
-	IsDefault     bool      `json:"is_default"`
-	Signature     string    `json:"signature"`
-	TelnyxInboxID string    `json:"telnyx_inbox_id,omitempty"`
-	UnreadCount   int       `json:"unread_count,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	ID               string          `json:"id"`
+	Address          string          `json:"address"`
+	DisplayName      string          `json:"display_name"`
+	OwnerUserID      string          `json:"owner_user_id,omitempty"`
+	OwnerEmail       string          `json:"owner_email,omitempty"`
+	OwnerName        string          `json:"owner_name,omitempty"`
+	AssignedEmail    string          `json:"assigned_email,omitempty"`
+	IsShared         bool            `json:"is_shared"`
+	SharedAccessMode string          `json:"shared_access_mode"` // all_users | selected_users
+	IsCatchAll       bool            `json:"is_catch_all"`
+	IsDefault        bool            `json:"is_default"`
+	Signature        string          `json:"signature"`
+	TelnyxInboxID    string          `json:"telnyx_inbox_id,omitempty"`
+	AccessRole       string          `json:"access_role,omitempty"` // owner | manage | send | read
+	Members          []MailboxMember `json:"members,omitempty"`
+	UnreadCount      int             `json:"unread_count,omitempty"`
+	CreatedAt        time.Time       `json:"created_at"`
+	UpdatedAt        time.Time       `json:"updated_at"`
 }
 
 // Label is a custom user-defined label attached to threads.

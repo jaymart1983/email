@@ -2,8 +2,18 @@
   import { onMount } from 'svelte';
   import { ProfileMenu, ProfileSettingsPanel, type MeResponse, type SessionUser } from '@mwap/ui';
   import { apiFetch, enableWebPush } from '$lib/api';
-  import type { BootstrapResponse, FilterRule, Label, Mailbox } from '$lib/types';
+  import type {
+    AdminMailboxesResponse,
+    BootstrapResponse,
+    DirectoryUser,
+    FilterRule,
+    Label,
+    Mailbox,
+    MailboxMember,
+    SharedAccessMode
+  } from '$lib/types';
   import SignInView from '$lib/components/SignInView.svelte';
+  import MailboxOnboardingModal from '$lib/components/MailboxOnboardingModal.svelte';
 
   let loading = $state(true);
   let user = $state<SessionUser | null>(null);
@@ -11,17 +21,44 @@
   let turnstileSiteKey = $state<string | undefined>(undefined);
   let devLogin = $state(false);
   let emailDomain = $state('');
+  let needsOnboarding = $state(false);
+  let suggestedAlias = $state('');
   let mailboxes = $state<Mailbox[]>([]);
   let labels = $state<Label[]>([]);
   let rules = $state<FilterRule[]>([]);
   let statusMsg = $state('');
 
-  // New mailbox form
+  // Admin mailboxes & directory state
+  let adminMailboxes = $state<Mailbox[]>([]);
+  let directoryUsers = $state<DirectoryUser[]>([]);
+
+  // New personal alias form
   let newAddr = $state('');
   let newDisplayName = $state('');
   let newSig = $state('');
-  let newShared = $state(false);
-  let newCatchAll = $state(false);
+
+  // Admin: create shared mailbox form
+  let sharedAddr = $state('');
+  let sharedDisplayName = $state('');
+  let sharedSig = $state('');
+  let sharedCatchAll = $state(false);
+  let sharedMode = $state<SharedAccessMode>('all_users');
+  let sharedMemberRoles = $state<Record<string, 'read' | 'send' | 'manage'>>({});
+
+  // Admin: pre-assign personal mailbox form
+  let preassignAddr = $state('');
+  let preassignDisplayName = $state('');
+  let preassignUserId = $state('');
+  let preassignEmail = $state('');
+
+  // Admin: inline state for editing shared members & ownership reassignment
+  let memberDrafts = $state<Record<string, Record<string, 'read' | 'send' | 'manage'>>>({});
+  let reassignOwnerDraft = $state<Record<string, string>>({});
+  let reassignEmailDraft = $state<Record<string, string>>({});
+
+  const myMailboxes = $derived(mailboxes.filter((m) => !m.is_shared));
+  const adminSharedMailboxes = $derived(adminMailboxes.filter((m) => m.is_shared));
+  const adminPersonalMailboxes = $derived(adminMailboxes.filter((m) => !m.is_shared));
 
   // New filter rule form
   let ruleName = $state('');
@@ -64,17 +101,22 @@
       const boot = await apiFetch<BootstrapResponse>('/api/mail/bootstrap');
       user = me.user ?? boot.user;
       emailDomain = boot.email_domain;
+      needsOnboarding = Boolean(boot.needs_onboarding);
+      suggestedAlias = boot.suggested_alias || '';
       mailboxes = boot.mailboxes || [];
       labels = boot.labels || [];
       rules = boot.rules || [];
 
-      const [mcpData, notifData] = await Promise.all([
+      const [mcpData, notifData, adminData] = await Promise.all([
         apiFetch<{
           mcp_url: string;
           clients: Array<{ client_id: string; client_name: string; status: string }>;
           pats: Array<{ id: string; name: string; display_prefix: string; scopes: string[] }>;
         }>('/api/settings/mcp').catch(() => null),
-        apiFetch<{ vapid_public_key?: string }>('/api/notifications').catch(() => null)
+        apiFetch<{ vapid_public_key?: string }>('/api/notifications').catch(() => null),
+        user?.role === 'admin'
+          ? apiFetch<AdminMailboxesResponse>('/api/mail/admin/mailboxes').catch(() => null)
+          : Promise.resolve(null)
       ]);
       if (mcpData) {
         mcpUrl = mcpData.mcp_url || '';
@@ -84,6 +126,28 @@
       if (notifData?.vapid_public_key) {
         vapidPublicKey = notifData.vapid_public_key;
       }
+      if (adminData) {
+        adminMailboxes = adminData.mailboxes || [];
+        directoryUsers = adminData.users || [];
+        const nextMembers: Record<string, Record<string, 'read' | 'send' | 'manage'>> = {};
+        const nextOwner: Record<string, string> = {};
+        const nextEmail: Record<string, string> = {};
+        for (const mb of adminMailboxes) {
+          if (mb.is_shared) {
+            const map: Record<string, 'read' | 'send' | 'manage'> = {};
+            for (const mm of mb.members || []) {
+              map[mm.user_id] = mm.role;
+            }
+            nextMembers[mb.id] = map;
+          } else {
+            nextOwner[mb.id] = mb.owner_user_id || '';
+            nextEmail[mb.id] = mb.assigned_email || '';
+          }
+        }
+        memberDrafts = nextMembers;
+        reassignOwnerDraft = nextOwner;
+        reassignEmailDraft = nextEmail;
+      }
     } catch {
       user = null;
     } finally {
@@ -91,7 +155,42 @@
     }
   }
 
-  async function createMailbox(e: SubmitEvent) {
+  function toggleNewSharedMember(userId: string, checked: boolean) {
+    const next = { ...sharedMemberRoles };
+    if (checked) {
+      next[userId] = next[userId] || 'send';
+    } else {
+      delete next[userId];
+    }
+    sharedMemberRoles = next;
+  }
+
+  function setNewSharedMemberRole(userId: string, role: 'read' | 'send' | 'manage') {
+    sharedMemberRoles = { ...sharedMemberRoles, [userId]: role };
+  }
+
+  function toggleExistingSharedMember(mbId: string, userId: string, checked: boolean) {
+    const cur = { ...(memberDrafts[mbId] || {}) };
+    if (checked) {
+      cur[userId] = cur[userId] || 'send';
+    } else {
+      delete cur[userId];
+    }
+    memberDrafts = { ...memberDrafts, [mbId]: cur };
+  }
+
+  function setExistingSharedMemberRole(mbId: string, userId: string, role: 'read' | 'send' | 'manage') {
+    const cur = { ...(memberDrafts[mbId] || {}) };
+    cur[userId] = role;
+    memberDrafts = { ...memberDrafts, [mbId]: cur };
+  }
+
+  function mapToMembers(m: Record<string, 'read' | 'send' | 'manage'> | undefined): MailboxMember[] {
+    if (!m) return [];
+    return Object.entries(m).map(([user_id, role]) => ({ user_id, role }));
+  }
+
+  async function createPersonalAlias(e: SubmitEvent) {
     e.preventDefault();
     statusMsg = '';
     try {
@@ -101,40 +200,147 @@
           address: newAddr.trim(),
           display_name: newDisplayName.trim(),
           signature: newSig.trim(),
-          is_shared: newShared,
-          is_catch_all: newCatchAll
+          is_shared: false
         })
       });
       newAddr = '';
       newDisplayName = '';
       newSig = '';
-      newShared = false;
-      newCatchAll = false;
-      statusMsg = 'Mailbox address created.';
+      statusMsg = 'Personal alias created.';
       await loadAll();
     } catch (err) {
-      statusMsg = err instanceof Error ? err.message : 'Failed to create mailbox';
+      statusMsg = err instanceof Error ? err.message : 'Failed to create alias';
+    }
+  }
+
+  async function createSharedMailbox(e: SubmitEvent) {
+    e.preventDefault();
+    statusMsg = '';
+    try {
+      await apiFetch('/api/mail/mailboxes', {
+        method: 'POST',
+        body: JSON.stringify({
+          address: sharedAddr.trim(),
+          display_name: sharedDisplayName.trim(),
+          signature: sharedSig.trim(),
+          is_shared: true,
+          shared_access_mode: sharedMode,
+          is_catch_all: sharedCatchAll,
+          members: sharedMode === 'selected_users' ? mapToMembers(sharedMemberRoles) : []
+        })
+      });
+      sharedAddr = '';
+      sharedDisplayName = '';
+      sharedSig = '';
+      sharedCatchAll = false;
+      sharedMode = 'all_users';
+      sharedMemberRoles = {};
+      statusMsg = 'Shared mailbox created.';
+      await loadAll();
+    } catch (err) {
+      statusMsg = err instanceof Error ? err.message : 'Failed to create shared mailbox';
+    }
+  }
+
+  async function createPreassignedMailbox(e: SubmitEvent) {
+    e.preventDefault();
+    statusMsg = '';
+    try {
+      await apiFetch('/api/mail/mailboxes', {
+        method: 'POST',
+        body: JSON.stringify({
+          address: preassignAddr.trim(),
+          display_name: preassignDisplayName.trim(),
+          is_shared: false,
+          owner_user_id: preassignUserId || undefined,
+          assigned_email: !preassignUserId ? preassignEmail.trim() : undefined
+        })
+      });
+      preassignAddr = '';
+      preassignDisplayName = '';
+      preassignUserId = '';
+      preassignEmail = '';
+      statusMsg = 'Personal mailbox assigned.';
+      await loadAll();
+    } catch (err) {
+      statusMsg = err instanceof Error ? err.message : 'Failed to assign mailbox';
     }
   }
 
   async function saveMailboxMeta(mb: Mailbox) {
-    await apiFetch(`/api/mail/mailboxes/${mb.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        display_name: mb.display_name,
-        signature: mb.signature,
-        is_default: mb.is_default,
+    statusMsg = '';
+    try {
+      await apiFetch(`/api/mail/mailboxes/${mb.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          display_name: mb.display_name,
+          signature: mb.signature,
+          is_default: mb.is_default
+        })
+      });
+      statusMsg = `Updated ${mb.address}`;
+      await loadAll();
+    } catch (err) {
+      statusMsg = err instanceof Error ? err.message : 'Failed to update mailbox';
+    }
+  }
+
+  async function saveSharedMailboxAdmin(mb: Mailbox) {
+    statusMsg = '';
+    try {
+      const mode = mb.shared_access_mode || 'selected_users';
+      await apiFetch(`/api/mail/mailboxes/${mb.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          display_name: mb.display_name,
+          signature: mb.signature,
+          is_catch_all: mb.is_catch_all,
+          shared_access_mode: mode,
+          members: mapToMembers(memberDrafts[mb.id])
+        })
+      });
+      statusMsg = `Saved shared mailbox ${mb.address}`;
+      await loadAll();
+    } catch (err) {
+      statusMsg = err instanceof Error ? err.message : 'Failed to save shared mailbox';
+    }
+  }
+
+  async function savePersonalOwnershipAdmin(mb: Mailbox) {
+    statusMsg = '';
+    try {
+      const nextOwner = reassignOwnerDraft[mb.id] || '';
+      const nextEmail = (reassignEmailDraft[mb.id] || '').trim();
+      const payload: Record<string, unknown> = {
         is_catch_all: mb.is_catch_all
-      })
-    });
-    statusMsg = `Updated ${mb.address}`;
-    await loadAll();
+      };
+      if (nextOwner) {
+        payload.owner_user_id = nextOwner;
+        payload.assigned_email = '';
+      } else if (nextEmail) {
+        payload.owner_user_id = '';
+        payload.assigned_email = nextEmail;
+      }
+      await apiFetch(`/api/mail/mailboxes/${mb.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload)
+      });
+      statusMsg = `Updated ownership for ${mb.address}`;
+      await loadAll();
+    } catch (err) {
+      statusMsg = err instanceof Error ? err.message : 'Failed to reassign mailbox';
+    }
   }
 
   async function deleteMailbox(id: string) {
-    await apiFetch(`/api/mail/mailboxes/${id}`, { method: 'DELETE' });
-    statusMsg = 'Mailbox deleted.';
-    await loadAll();
+    statusMsg = '';
+    try {
+      await apiFetch(`/api/mail/mailboxes/${id}`, { method: 'DELETE' });
+      statusMsg = 'Mailbox deleted.';
+      await loadAll();
+    } catch (err) {
+      statusMsg = err instanceof Error ? err.message : 'Failed to delete mailbox';
+    }
   }
 
   async function createRule(e: SubmitEvent) {
@@ -240,6 +446,17 @@
   <main class="settings-shell"><p>Loading settings…</p></main>
 {:else if !user}
   <SignInView onSignedIn={loadAll} {turnstileSiteKey} {devLogin} />
+{:else if needsOnboarding}
+  <MailboxOnboardingModal
+    {user}
+    {emailDomain}
+    {suggestedAlias}
+    onComplete={async () => {
+      needsOnboarding = false;
+      await loadAll();
+    }}
+    onLogout={signOut}
+  />
 {:else}
   <div class="settings-shell">
     <header class="settings-head">
@@ -267,16 +484,15 @@
 
     <main class="settings-grid">
       <section class="card">
-        <h2>Mailboxes & Aliases (@{emailDomain})</h2>
-        <p class="muted">Each household member gets their own private mailbox plus access to shared household addresses.</p>
+        <h2>My Mailboxes & Aliases (@{emailDomain})</h2>
+        <p class="muted">Your private personal addresses. Only you can view or send from your personal mailboxes.</p>
 
         <div class="mb-list">
-          {#each mailboxes as mb (mb.id)}
+          {#each myMailboxes as mb (mb.id)}
             <div class="mb-card">
               <div class="mb-top">
                 <strong>{mb.address}</strong>
                 {#if mb.is_default}<span class="pill ok">Default</span>{/if}
-                {#if mb.is_shared}<span class="pill">Shared</span>{/if}
                 {#if mb.is_catch_all}<span class="pill warn">Catch-All</span>{/if}
               </div>
               <div class="mb-fields">
@@ -285,11 +501,8 @@
               </div>
               <div class="mb-actions">
                 <label><input type="checkbox" bind:checked={mb.is_default} /> Default sender</label>
-                {#if user.role === 'admin'}
-                  <label><input type="checkbox" bind:checked={mb.is_catch_all} /> Catch-all</label>
-                {/if}
                 <button type="button" class="btn btn-primary" onclick={() => saveMailboxMeta(mb)}>Save</button>
-                {#if mailboxes.length > 1}
+                {#if myMailboxes.length > 1}
                   <button type="button" class="btn btn-danger" onclick={() => deleteMailbox(mb.id)}>Delete</button>
                 {/if}
               </div>
@@ -297,22 +510,260 @@
           {/each}
         </div>
 
-        <form class="sub-form" onsubmit={createMailbox}>
-          <h3>Add mailbox or alias</h3>
+        <form class="sub-form" onsubmit={createPersonalAlias}>
+          <h3>Add personal alias</h3>
           <div class="row-2">
-            <input class="input" type="text" bind:value={newAddr} placeholder={`local-part (e.g. family) @${emailDomain}`} required />
+            <input class="input" type="text" bind:value={newAddr} placeholder={`alias @${emailDomain}`} required />
             <input class="input" type="text" bind:value={newDisplayName} placeholder="Display name" />
           </div>
           <input class="input" type="text" bind:value={newSig} placeholder="Optional signature" />
-          {#if user.role === 'admin'}
-            <div class="check-row">
-              <label><input type="checkbox" bind:checked={newShared} /> Shared household mailbox</label>
-              <label><input type="checkbox" bind:checked={newCatchAll} /> Set as domain catch-all</label>
-            </div>
-          {/if}
-          <button type="submit" class="btn btn-primary">Create address</button>
+          <button type="submit" class="btn btn-primary">Create personal alias</button>
         </form>
       </section>
+
+      {#if user.role === 'admin'}
+        <section id="shared-mailboxes" class="card admin-wide">
+          <h2>Admin: Shared Mailboxes & Household Permissions</h2>
+          <p class="muted">
+            Create shared household addresses (e.g. <code>family@{emailDomain}</code>, <code>bills@{emailDomain}</code>) with
+            <strong>All Users (Default View)</strong> or <strong>Specific Users Only</strong> permissions.
+          </p>
+
+          {#if adminSharedMailboxes.length > 0}
+            <div class="mb-list">
+              {#each adminSharedMailboxes as mb (mb.id)}
+                <div class="mb-card">
+                  <div class="mb-top">
+                    <strong>{mb.address}</strong>
+                    <span class="pill">{mb.shared_access_mode === 'all_users' ? 'All Users (Default View)' : 'Specific Users Only'}</span>
+                    {#if mb.is_catch_all}<span class="pill warn">Catch-All</span>{/if}
+                  </div>
+                  <div class="mb-fields">
+                    <input class="input" type="text" aria-label={`Display name for ${mb.address}`} bind:value={mb.display_name} placeholder="Display name" />
+                    <input class="input" type="text" aria-label={`Signature for ${mb.address}`} bind:value={mb.signature} placeholder="Signature (optional)" />
+                  </div>
+
+                  <div class="access-mode-box">
+                    <span class="field-label">Access Mode</span>
+                    <div class="radio-row">
+                      <label>
+                        <input
+                          type="radio"
+                          name={`mode-${mb.id}`}
+                          value="all_users"
+                          checked={mb.shared_access_mode === 'all_users'}
+                          onchange={() => { mb.shared_access_mode = 'all_users'; }}
+                        />
+                        All Users (Default View)
+                      </label>
+                      <label>
+                        <input
+                          type="radio"
+                          name={`mode-${mb.id}`}
+                          value="selected_users"
+                          checked={mb.shared_access_mode !== 'all_users'}
+                          onchange={() => { mb.shared_access_mode = 'selected_users'; }}
+                        />
+                        Specific Users Only
+                      </label>
+                    </div>
+
+                    {#if mb.shared_access_mode !== 'all_users'}
+                      <div class="member-grid">
+                        {#each directoryUsers as du (du.id)}
+                          {@const curRole = memberDrafts[mb.id]?.[du.id]}
+                          <div class="member-row">
+                            <label class="member-check">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(curRole)}
+                                onchange={(e) => toggleExistingSharedMember(mb.id, du.id, (e.currentTarget as HTMLInputElement).checked)}
+                              />
+                              <span>{du.display_name || du.email}</span>
+                              <span class="muted small">({du.email})</span>
+                            </label>
+                            {#if curRole}
+                              <select
+                                class="input role-select"
+                                aria-label={`Permission for ${du.email}`}
+                                value={curRole}
+                                onchange={(e) =>
+                                  setExistingSharedMemberRole(
+                                    mb.id,
+                                    du.id,
+                                    (e.currentTarget as HTMLSelectElement).value as 'read' | 'send' | 'manage'
+                                  )
+                                }
+                              >
+                                <option value="read">Read only</option>
+                                <option value="send">Read &amp; Send</option>
+                                <option value="manage">Manage</option>
+                              </select>
+                            {/if}
+                          </div>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+
+                  <div class="mb-actions">
+                    <label><input type="checkbox" bind:checked={mb.is_catch_all} /> Domain catch-all</label>
+                    <button type="button" class="btn btn-primary" onclick={() => saveSharedMailboxAdmin(mb)}>Save shared mailbox</button>
+                    <button type="button" class="btn btn-danger" onclick={() => deleteMailbox(mb.id)}>Delete</button>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+
+          <form class="sub-form" onsubmit={createSharedMailbox}>
+            <h3>Create Shared Mailbox</h3>
+            <div class="row-2">
+              <input class="input" type="text" bind:value={sharedAddr} placeholder={`family or bills @${emailDomain}`} required />
+              <input class="input" type="text" bind:value={sharedDisplayName} placeholder="Display name (e.g. Family Inbox)" />
+            </div>
+            <input class="input" type="text" bind:value={sharedSig} placeholder="Optional signature" />
+
+            <div class="access-mode-box">
+              <span class="field-label">Who can access this shared mailbox?</span>
+              <div class="radio-row">
+                <label>
+                  <input type="radio" name="new-shared-mode" value="all_users" bind:group={sharedMode} />
+                  All Users (Default View) — auto-visible to all current &amp; future users
+                </label>
+                <label>
+                  <input type="radio" name="new-shared-mode" value="selected_users" bind:group={sharedMode} />
+                  Specific Users Only — pick members &amp; permissions below
+                </label>
+              </div>
+
+              {#if sharedMode === 'selected_users'}
+                <div class="member-grid">
+                  {#each directoryUsers as du (du.id)}
+                    {@const curRole = sharedMemberRoles[du.id]}
+                    <div class="member-row">
+                      <label class="member-check">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(curRole)}
+                          onchange={(e) => toggleNewSharedMember(du.id, (e.currentTarget as HTMLInputElement).checked)}
+                        />
+                        <span>{du.display_name || du.email}</span>
+                        <span class="muted small">({du.email})</span>
+                      </label>
+                      {#if curRole}
+                        <select
+                          class="input role-select"
+                          aria-label={`Initial permission for ${du.email}`}
+                          value={curRole}
+                          onchange={(e) =>
+                            setNewSharedMemberRole(
+                              du.id,
+                              (e.currentTarget as HTMLSelectElement).value as 'read' | 'send' | 'manage'
+                            )
+                          }
+                        >
+                          <option value="read">Read only</option>
+                          <option value="send">Read &amp; Send</option>
+                          <option value="manage">Manage</option>
+                        </select>
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+
+            <div class="check-row">
+              <label><input type="checkbox" bind:checked={sharedCatchAll} /> Set as domain catch-all</label>
+            </div>
+            <button type="submit" class="btn btn-primary">Create shared mailbox</button>
+          </form>
+
+          <div class="sub-form">
+            <h3>Personal Mailbox Ownership &amp; Pre-Assignment</h3>
+            <p class="muted small">
+              Reassign an existing personal mailbox to another registered user, or pre-assign by email so it binds automatically on first sign-in.
+              Admins only manage ownership metadata and never see other users' private messages.
+            </p>
+
+            {#if adminPersonalMailboxes.length > 0}
+              <div class="mb-list">
+                {#each adminPersonalMailboxes as mb (mb.id)}
+                  <div class="mb-card">
+                    <div class="mb-top">
+                      <strong>{mb.address}</strong>
+                      {#if mb.owner_user_id}
+                        <span class="pill ok">Owner: {mb.owner_name || mb.owner_email || mb.owner_user_id}</span>
+                      {:else if mb.assigned_email}
+                        <span class="pill warn">Pre-assigned: {mb.assigned_email}</span>
+                      {:else}
+                        <span class="pill">Unassigned</span>
+                      {/if}
+                    </div>
+                    <div class="row-2">
+                      <select
+                        class="input"
+                        aria-label={`Assign registered user for ${mb.address}`}
+                        value={reassignOwnerDraft[mb.id] || ''}
+                        onchange={(e) => {
+                          const val = (e.currentTarget as HTMLSelectElement).value;
+                          reassignOwnerDraft = { ...reassignOwnerDraft, [mb.id]: val };
+                          if (val) reassignEmailDraft = { ...reassignEmailDraft, [mb.id]: '' };
+                        }}
+                      >
+                        <option value="">— Pre-assign by email instead —</option>
+                        {#each directoryUsers as du (du.id)}
+                          <option value={du.id}>{du.display_name || du.email} ({du.email})</option>
+                        {/each}
+                      </select>
+                      <input
+                        class="input"
+                        type="email"
+                        aria-label={`Pre-assign email for ${mb.address}`}
+                        placeholder="user@example.com (binds on first login)"
+                        disabled={Boolean(reassignOwnerDraft[mb.id])}
+                        value={reassignEmailDraft[mb.id] || ''}
+                        oninput={(e) => {
+                          reassignEmailDraft = { ...reassignEmailDraft, [mb.id]: (e.currentTarget as HTMLInputElement).value };
+                        }}
+                      />
+                    </div>
+                    <div class="mb-actions">
+                      <button type="button" class="btn btn-primary" onclick={() => savePersonalOwnershipAdmin(mb)}>Save assignment</button>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+
+            <form class="sub-form" onsubmit={createPreassignedMailbox}>
+              <h3>Pre-Assign New Personal Mailbox</h3>
+              <div class="row-2">
+                <input class="input" type="text" bind:value={preassignAddr} placeholder={`local-part @${emailDomain}`} required />
+                <input class="input" type="text" bind:value={preassignDisplayName} placeholder="Display name" />
+              </div>
+              <div class="row-2">
+                <select class="input" aria-label="Registered user" bind:value={preassignUserId}>
+                  <option value="">— Pre-assign by email below —</option>
+                  {#each directoryUsers as du (du.id)}
+                    <option value={du.id}>{du.display_name || du.email} ({du.email})</option>
+                  {/each}
+                </select>
+                <input
+                  class="input"
+                  type="email"
+                  bind:value={preassignEmail}
+                  placeholder="Future user login email"
+                  disabled={Boolean(preassignUserId)}
+                  required={!preassignUserId}
+                />
+              </div>
+              <button type="submit" class="btn btn-primary">Create &amp; assign mailbox</button>
+            </form>
+          </div>
+        </section>
+      {/if}
 
       <section class="card">
         <h2>Appearance, Undo-Send & PWA Push</h2>
@@ -558,5 +1009,59 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+  }
+  .admin-wide {
+    grid-column: 1 / -1;
+  }
+  .access-mode-box {
+    padding: 10px 12px;
+    border-radius: var(--r-sm);
+    background: var(--surface-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .field-label {
+    font-size: 0.82rem;
+    font-weight: 600;
+  }
+  .radio-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 0.86rem;
+  }
+  .radio-row label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+  }
+  .member-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .member-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .member-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.86rem;
+    cursor: pointer;
+  }
+  .role-select {
+    width: auto;
+    min-width: 130px;
+    padding: 4px 8px;
+    font-size: 0.82rem;
   }
 </style>

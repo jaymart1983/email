@@ -13,6 +13,7 @@
     ThreadDetail
   } from '$lib/types';
   import SignInView from '$lib/components/SignInView.svelte';
+  import MailboxOnboardingModal from '$lib/components/MailboxOnboardingModal.svelte';
   import ComposeDock from '$lib/components/ComposeDock.svelte';
   import ThreadReader from '$lib/components/ThreadReader.svelte';
 
@@ -23,6 +24,8 @@
   let appVersion = $state<string | undefined>(undefined);
   let emailDomain = $state('');
   let transportName = $state('');
+  let needsOnboarding = $state(false);
+  let suggestedAlias = $state('');
   let mailboxes = $state<Mailbox[]>([]);
   let labels = $state<Label[]>([]);
   let contacts = $state<Contact[]>([]);
@@ -95,6 +98,8 @@
   const LABEL_COLORS = ['#1d4ed8', '#0f766e', '#6d28d9', '#047857', '#b45309', '#be123c', '#0369a1'];
 
   const selectedList = $derived(Object.keys(selectedIds).filter((k) => selectedIds[k]));
+  const myMailboxes = $derived(mailboxes.filter((m) => !m.is_shared));
+  const sharedMailboxes = $derived(mailboxes.filter((m) => m.is_shared));
 
   function showToast(text: string, undoMessageId?: string, ms = 6500) {
     if (toastTimer) clearTimeout(toastTimer);
@@ -136,10 +141,14 @@
       user = me.user ?? data.user;
       emailDomain = data.email_domain;
       transportName = data.transport;
+      needsOnboarding = Boolean(data.needs_onboarding);
+      suggestedAlias = data.suggested_alias || '';
       mailboxes = data.mailboxes || [];
       labels = data.labels || [];
       if (data.counts) counts = data.counts;
-      await Promise.all([loadThreads(), loadContacts()]);
+      if (!needsOnboarding) {
+        await Promise.all([loadThreads(), loadContacts()]);
+      }
     } catch {
       user = null;
     } finally {
@@ -509,6 +518,17 @@
   </main>
 {:else if !user}
   <SignInView onSignedIn={loadBootstrap} {turnstileSiteKey} {devLogin} />
+{:else if needsOnboarding}
+  <MailboxOnboardingModal
+    {user}
+    {emailDomain}
+    {suggestedAlias}
+    onComplete={async () => {
+      needsOnboarding = false;
+      await loadBootstrap();
+    }}
+    onLogout={signOut}
+  />
 {:else}
   <div class="mail-app">
     <header class="topbar">
@@ -591,10 +611,10 @@
         </nav>
 
         <div class="nav-section-head">
-          <span>Mailboxes</span>
-          <a href="/settings" aria-label="Manage mailboxes">+</a>
+          <span>My Mailboxes</span>
+          <a href="/settings" aria-label="Manage personal mailboxes">+</a>
         </div>
-        <nav aria-label="Mailboxes">
+        <nav aria-label="My mailboxes">
           <button
             type="button"
             class="nav-item"
@@ -604,15 +624,16 @@
             <span aria-hidden="true">📬</span>
             <span>All Mailboxes</span>
           </button>
-          {#each mailboxes as mb (mb.id)}
+          {#each myMailboxes as mb (mb.id)}
             {@const mbUnread = counts.mailbox_unread[mb.id] || 0}
             <button
               type="button"
               class="nav-item"
               class:active={activeMailboxId === mb.id}
               onclick={() => selectMailbox(mb.id)}
+              title={mb.address}
             >
-              <span aria-hidden="true">{mb.is_shared ? '👥' : '👤'}</span>
+              <span aria-hidden="true">👤</span>
               <span class="nav-addr">{mb.address.split('@')[0]}</span>
               {#if mbUnread > 0}
                 <span class="nav-badge">{mbUnread}</span>
@@ -620,6 +641,40 @@
             </button>
           {/each}
         </nav>
+
+        {#if sharedMailboxes.length > 0 || user.role === 'admin'}
+          <div class="nav-section-head">
+            <span>Shared Mailboxes</span>
+            {#if user.role === 'admin'}
+              <a href="/settings#shared-mailboxes" aria-label="Manage shared mailboxes">+</a>
+            {/if}
+          </div>
+          <nav aria-label="Shared mailboxes">
+            {#if sharedMailboxes.length === 0}
+              <p class="nav-empty">No shared mailboxes yet</p>
+            {:else}
+              {#each sharedMailboxes as mb (mb.id)}
+                {@const mbUnread = counts.mailbox_unread[mb.id] || 0}
+                <button
+                  type="button"
+                  class="nav-item"
+                  class:active={activeMailboxId === mb.id}
+                  onclick={() => selectMailbox(mb.id)}
+                  title={`${mb.address}${mb.access_role === 'read' ? ' (Read-only)' : ''}`}
+                >
+                  <span aria-hidden="true">👥</span>
+                  <span class="nav-addr">{mb.address.split('@')[0]}</span>
+                  {#if mb.access_role === 'read'}
+                    <span class="nav-role-tag">RO</span>
+                  {/if}
+                  {#if mbUnread > 0}
+                    <span class="nav-badge">{mbUnread}</span>
+                  {/if}
+                </button>
+              {/each}
+            {/if}
+          </nav>
+        {/if}
 
         <div class="nav-section-head">
           <span>Labels</span>
@@ -842,14 +897,24 @@
           {#if badge > 0}<span class="nav-badge">{badge}</span>{/if}
         </button>
       {/each}
-      <div class="nav-section-head"><span>Mailboxes</span></div>
+      <div class="nav-section-head"><span>My Mailboxes</span></div>
       <button type="button" class="nav-item" class:active={activeMailboxId === ''} onclick={() => selectMailbox('')}>📬 All Mailboxes</button>
-      {#each mailboxes as mb (mb.id)}
+      {#each myMailboxes as mb (mb.id)}
         <button type="button" class="nav-item" class:active={activeMailboxId === mb.id} onclick={() => selectMailbox(mb.id)}>
-          <span>{mb.is_shared ? '👥' : '👤'}</span>
+          <span>👤</span>
           <span>{mb.address}</span>
         </button>
       {/each}
+      {#if sharedMailboxes.length > 0}
+        <div class="nav-section-head"><span>Shared Mailboxes</span></div>
+        {#each sharedMailboxes as mb (mb.id)}
+          <button type="button" class="nav-item" class:active={activeMailboxId === mb.id} onclick={() => selectMailbox(mb.id)}>
+            <span>👥</span>
+            <span>{mb.address}</span>
+            {#if mb.access_role === 'read'}<span class="nav-role-tag">RO</span>{/if}
+          </button>
+        {/each}
+      {/if}
     </div>
   </dialog>
 
@@ -939,6 +1004,20 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .nav-empty {
+    margin: 4px 12px 8px;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+  }
+  .nav-role-tag {
+    font-size: 0.65rem;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--surface-subtle);
+    color: var(--text-muted);
+    margin-left: auto;
   }
   .dot {
     width: 10px;

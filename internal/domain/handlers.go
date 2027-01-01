@@ -37,10 +37,10 @@ func writeErr(w http.ResponseWriter, err error) {
 func (s *Service) RegisterHTTPRoutes(mux *http.ServeMux, authSvc *auth.Service, telnyxPublicKey string, allowDevSim bool) {
 	req := authSvc.RequireAuth
 
-	// Bootstrap payload: current user's mailboxes, labels, folder counts, domain & provider info.
+	// Bootstrap payload: current user's mailboxes, onboarding state, labels, folder counts, domain & provider info.
 	mux.Handle("GET /api/mail/bootstrap", req(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, _ := auth.UserFromContext(r.Context())
-		mailboxes, err := s.EnsureUserMailbox(r.Context(), u)
+		mailboxes, needsOnboarding, suggestedAlias, err := s.SyncUserMailboxes(r.Context(), u)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -51,42 +51,66 @@ func (s *Service) RegisterHTTPRoutes(mux *http.ServeMux, authSvc *auth.Service, 
 		userView := *u
 		userView.AvatarURL = u.EffectiveAvatarURL()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"user":         &userView,
-			"email_domain": s.emailDomain,
-			"transport":    s.transport.Name(),
-			"ai_enabled":   s.ai != nil && s.ai.APIKey != "",
-			"mailboxes":    nonNilSlice(mailboxes),
-			"labels":       nonNilSlice(labels),
-			"counts":       counts,
-			"rules":        nonNilSlice(rules),
+			"user":             &userView,
+			"email_domain":     s.emailDomain,
+			"transport":        s.transport.Name(),
+			"ai_enabled":       s.ai != nil && s.ai.APIKey != "",
+			"needs_onboarding": needsOnboarding,
+			"suggested_alias":  suggestedAlias,
+			"mailboxes":        nonNilSlice(mailboxes),
+			"labels":           nonNilSlice(labels),
+			"counts":           counts,
+			"rules":            nonNilSlice(rules),
 		})
 	})))
 
-	// Mailboxes CRUD
+	// Mailboxes CRUD, live alias availability check, first-sign-in onboarding & admin management
 	mux.Handle("GET /api/mail/mailboxes", req(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, _ := auth.UserFromContext(r.Context())
-		list, err := s.EnsureUserMailbox(r.Context(), u)
+		list, needsOnboarding, suggestedAlias, err := s.SyncUserMailboxes(r.Context(), u)
 		if err != nil {
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"mailboxes": nonNilSlice(list), "email_domain": s.emailDomain})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"mailboxes":        nonNilSlice(list),
+			"email_domain":     s.emailDomain,
+			"needs_onboarding": needsOnboarding,
+			"suggested_alias":  suggestedAlias,
+		})
+	})))
+
+	mux.Handle("GET /api/mail/mailboxes/check", req(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		res := s.CheckAliasAvailability(r.Context(), r.URL.Query().Get("alias"))
+		writeJSON(w, http.StatusOK, res)
+	})))
+
+	mux.Handle("POST /api/mail/mailboxes/onboard", req(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, _ := auth.UserFromContext(r.Context())
+		var body struct {
+			Alias       string `json:"alias"`
+			DisplayName string `json:"display_name"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		mb, err := s.ClaimPersonalMailbox(r.Context(), u, body.Alias, body.DisplayName)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, mb)
 	})))
 
 	mux.Handle("POST /api/mail/mailboxes", req(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, _ := auth.UserFromContext(r.Context())
-		var body struct {
-			Address     string `json:"address"`
-			DisplayName string `json:"display_name"`
-			Signature   string `json:"signature"`
-			IsShared    bool   `json:"is_shared"`
-			IsCatchAll  bool   `json:"is_catch_all"`
-		}
+		var body CreateMailboxOptions
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 			return
 		}
-		mb, err := s.CreateMailbox(r.Context(), u, body.Address, body.DisplayName, body.Signature, body.IsShared, body.IsCatchAll)
+		mb, err := s.CreateMailboxWithOptions(r.Context(), u, body)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -97,47 +121,73 @@ func (s *Service) RegisterHTTPRoutes(mux *http.ServeMux, authSvc *auth.Service, 
 	mux.Handle("PATCH /api/mail/mailboxes/{id}", req(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, _ := auth.UserFromContext(r.Context())
 		id := r.PathValue("id")
-		mb, err := s.store.GetMailbox(r.Context(), id)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		if mb.OwnerUserID != u.ID && u.Role != "admin" {
-			writeErr(w, ErrForbidden)
-			return
-		}
-		var body struct {
-			DisplayName *string `json:"display_name"`
-			Signature   *string `json:"signature"`
-			IsDefault   *bool   `json:"is_default"`
-			IsCatchAll  *bool   `json:"is_catch_all"`
-			IsShared    *bool   `json:"is_shared"`
-		}
+		var body UpdateMailboxOptions
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 			return
 		}
-		if body.DisplayName != nil {
-			mb.DisplayName = strings.TrimSpace(*body.DisplayName)
-		}
-		if body.Signature != nil {
-			mb.Signature = *body.Signature
-		}
-		if body.IsDefault != nil {
-			mb.IsDefault = *body.IsDefault
-		}
-		if body.IsCatchAll != nil && u.Role == "admin" {
-			mb.IsCatchAll = *body.IsCatchAll
-		}
-		if body.IsShared != nil && u.Role == "admin" {
-			mb.IsShared = *body.IsShared
-		}
-		updated, err := s.store.UpdateMailbox(r.Context(), mb)
+		updated, err := s.UpdateMailboxWithOptions(r.Context(), u, id, body)
 		if err != nil {
 			writeErr(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, updated)
+	})))
+
+	mux.Handle("PUT /api/mail/mailboxes/{id}/members", req(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, _ := auth.UserFromContext(r.Context())
+		id := r.PathValue("id")
+		mb, err := s.store.GetMailbox(r.Context(), id)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		if !mb.IsShared {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "members only apply to shared mailboxes"})
+			return
+		}
+		role, _ := s.store.UserMailboxRole(r.Context(), u.ID, mb.ID)
+		if u.Role != "admin" && role != MailboxRoleManage {
+			writeErr(w, ErrForbidden)
+			return
+		}
+		var body struct {
+			Members []MailboxMember `json:"members"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		if err := s.store.SetMailboxMembers(r.Context(), mb.ID, body.Members); err != nil {
+			writeErr(w, err)
+			return
+		}
+		members, _ := s.store.ListMailboxMembers(r.Context(), mb.ID)
+		writeJSON(w, http.StatusOK, map[string]any{"members": nonNilSlice(members)})
+	})))
+
+	mux.Handle("GET /api/mail/admin/mailboxes", req(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, _ := auth.UserFromContext(r.Context())
+		if u.Role != "admin" {
+			writeErr(w, ErrForbidden)
+			return
+		}
+		s.registerUserInMemoryStore(u)
+		mailboxes, err := s.store.ListAllMailboxes(r.Context())
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		users, err := s.store.ListDirectoryUsers(r.Context())
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"mailboxes":    nonNilSlice(mailboxes),
+			"users":        nonNilSlice(users),
+			"email_domain": s.emailDomain,
+		})
 	})))
 
 	mux.Handle("DELETE /api/mail/mailboxes/{id}", req(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -204,7 +254,7 @@ func (s *Service) RegisterHTTPRoutes(mux *http.ServeMux, authSvc *auth.Service, 
 	// Threads listing, detail, update, bulk, delete
 	mux.Handle("GET /api/mail/threads", req(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, _ := auth.UserFromContext(r.Context())
-		_, _ = s.EnsureUserMailbox(r.Context(), u)
+		_, _, _, _ = s.SyncUserMailboxes(r.Context(), u)
 		q := r.URL.Query()
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		offset, _ := strconv.Atoi(q.Get("offset"))
@@ -278,8 +328,8 @@ func (s *Service) RegisterHTTPRoutes(mux *http.ServeMux, authSvc *auth.Service, 
 			writeErr(w, err)
 			return
 		}
-		ok, err := s.store.UserHasMailboxAccess(r.Context(), u.ID, detail.Thread.MailboxID)
-		if err != nil || !ok {
+		role, err := s.store.UserMailboxRole(r.Context(), u.ID, detail.Thread.MailboxID)
+		if err != nil || !canSendWithRole(role) {
 			writeErr(w, ErrForbidden)
 			return
 		}
@@ -339,8 +389,8 @@ func (s *Service) RegisterHTTPRoutes(mux *http.ServeMux, authSvc *auth.Service, 
 			writeErr(w, err)
 			return
 		}
-		ok, err := s.store.UserHasMailboxAccess(r.Context(), u.ID, msg.MailboxID)
-		if err != nil || !ok {
+		role, err := s.store.UserMailboxRole(r.Context(), u.ID, msg.MailboxID)
+		if err != nil || !canSendWithRole(role) {
 			writeErr(w, ErrForbidden)
 			return
 		}
@@ -487,22 +537,44 @@ func (s *Service) RegisterHTTPRoutes(mux *http.ServeMux, authSvc *auth.Service, 
 	mux.HandleFunc("POST /webhooks/comms/email", func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
 		if err != nil {
+			s.logger.Warn("telnyx webhook read error", "remote_addr", r.RemoteAddr, "err", err)
 			http.Error(w, "read error", http.StatusBadRequest)
 			return
 		}
+		hasSig := strings.TrimSpace(r.Header.Get("telnyx-signature-ed25519")) != ""
+		tsHeader := strings.TrimSpace(r.Header.Get("telnyx-timestamp"))
 		if strings.TrimSpace(telnyxPublicKey) != "" {
 			if !VerifyTelnyxWebhookSignature(r, raw, telnyxPublicKey, time.Now().UTC()) {
+				s.logger.Warn("telnyx webhook rejected: invalid signature",
+					"remote_addr", r.RemoteAddr,
+					"bytes", len(raw),
+					"has_sig", hasSig,
+					"timestamp", tsHeader,
+				)
 				http.Error(w, "invalid telnyx signature", http.StatusUnauthorized)
 				return
 			}
 		}
 		var env TelnyxWebhookEnvelope
 		if err := json.Unmarshal(raw, &env); err != nil {
+			s.logger.Warn("telnyx webhook rejected: invalid json",
+				"remote_addr", r.RemoteAddr,
+				"bytes", len(raw),
+				"err", err,
+			)
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
+		evType := firstNonEmpty(env.Data.EventType, env.Data.CanonicalEventType)
+		s.logger.Info("telnyx webhook received",
+			"event_type", evType,
+			"event_id", env.Data.ID,
+			"payload_id", firstNonEmpty(env.Data.Payload.ID, env.Data.Payload.MessageID),
+			"inbox_id", env.Data.Payload.InboxID,
+			"bytes", len(raw),
+		)
 		if err := s.ProcessTelnyxWebhook(r.Context(), &env); err != nil {
-			s.logger.Error("telnyx webhook processing failed", "event", env.Data.EventType, "err", err)
+			s.logger.Error("telnyx webhook processing failed", "event_type", evType, "event_id", env.Data.ID, "err", err)
 			http.Error(w, "processing error", http.StatusInternalServerError)
 			return
 		}
@@ -607,8 +679,8 @@ func (s *Service) applyBulkSingle(ctx context.Context, user *auth.User, threadID
 		if err != nil {
 			return err
 		}
-		ok, err := s.store.UserHasMailboxAccess(ctx, user.ID, detail.Thread.MailboxID)
-		if err != nil || !ok {
+		role, err := s.store.UserMailboxRole(ctx, user.ID, detail.Thread.MailboxID)
+		if err != nil || !canSendWithRole(role) {
 			return ErrForbidden
 		}
 		return s.store.DeleteThread(ctx, threadID)

@@ -22,13 +22,19 @@ var (
 type Store interface {
 	// Mailboxes
 	ListUserMailboxes(ctx context.Context, userID string) ([]*Mailbox, error)
+	ListAllMailboxes(ctx context.Context) ([]*Mailbox, error)
 	GetMailbox(ctx context.Context, id string) (*Mailbox, error)
 	GetMailboxByAddress(ctx context.Context, address string) (*Mailbox, error)
 	GetCatchAllMailbox(ctx context.Context) (*Mailbox, error)
 	CreateMailbox(ctx context.Context, m *Mailbox) (*Mailbox, error)
 	UpdateMailbox(ctx context.Context, m *Mailbox) (*Mailbox, error)
 	DeleteMailbox(ctx context.Context, id string) error
+	BindPreassignedMailboxes(ctx context.Context, userID, email string) (int, error)
 	UserHasMailboxAccess(ctx context.Context, userID, mailboxID string) (bool, error)
+	UserMailboxRole(ctx context.Context, userID, mailboxID string) (string, error)
+	ListMailboxMembers(ctx context.Context, mailboxID string) ([]MailboxMember, error)
+	SetMailboxMembers(ctx context.Context, mailboxID string, members []MailboxMember) error
+	ListDirectoryUsers(ctx context.Context) ([]DirectoryUser, error)
 	ListMailboxUserIDs(ctx context.Context, mailboxID string) ([]string, error)
 
 	// Labels
@@ -81,29 +87,110 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
+func normalizeSharedAccessMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case SharedAccessAllUsers:
+		return SharedAccessAllUsers
+	default:
+		return SharedAccessSelectedUsers
+	}
+}
+
+func normalizeMemberRole(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case MailboxRoleRead:
+		return MailboxRoleRead
+	case MailboxRoleManage, "owner":
+		return MailboxRoleManage
+	default:
+		return MailboxRoleSend
+	}
+}
+
+func canSendWithRole(role string) bool {
+	return role == MailboxRoleOwner || role == MailboxRoleManage || role == MailboxRoleSend
+}
+
 // MemoryStore implements Store in memory for local dev and race-tested unit tests.
 type MemoryStore struct {
-	mu           sync.RWMutex
-	mailboxes    map[string]*Mailbox
-	labels       map[string]*Label
-	threads      map[string]*Thread
-	threadLabels map[string]map[string]bool
-	messages     map[string]*Message
-	rules        map[string]*FilterRule
-	contacts     map[string]*Contact
+	mu             sync.RWMutex
+	mailboxes      map[string]*Mailbox
+	members        map[string]map[string]MailboxMember // mailboxID -> userID -> member
+	directoryUsers map[string]DirectoryUser            // userID -> user
+	labels         map[string]*Label
+	threads        map[string]*Thread
+	threadLabels   map[string]map[string]bool
+	messages       map[string]*Message
+	rules          map[string]*FilterRule
+	contacts       map[string]*Contact
 }
 
 // NewMemoryStore creates an empty in-memory Store.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		mailboxes:    make(map[string]*Mailbox),
-		labels:       make(map[string]*Label),
-		threads:      make(map[string]*Thread),
-		threadLabels: make(map[string]map[string]bool),
-		messages:     make(map[string]*Message),
-		rules:        make(map[string]*FilterRule),
-		contacts:     make(map[string]*Contact),
+		mailboxes:      make(map[string]*Mailbox),
+		members:        make(map[string]map[string]MailboxMember),
+		directoryUsers: make(map[string]DirectoryUser),
+		labels:         make(map[string]*Label),
+		threads:        make(map[string]*Thread),
+		threadLabels:   make(map[string]map[string]bool),
+		messages:       make(map[string]*Message),
+		rules:          make(map[string]*FilterRule),
+		contacts:       make(map[string]*Contact),
 	}
+}
+
+// RegisterDirectoryUser records an active user in MemoryStore for admin pickers and all_users events.
+func (s *MemoryStore) RegisterDirectoryUser(u DirectoryUser) {
+	if u.ID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u.Email = strings.ToLower(strings.TrimSpace(u.Email))
+	s.directoryUsers[u.ID] = u
+}
+
+func (s *MemoryStore) mailboxRoleLocked(userID string, m *Mailbox) string {
+	if m == nil || userID == "" {
+		return ""
+	}
+	if !m.IsShared {
+		if m.OwnerUserID == userID {
+			return MailboxRoleOwner
+		}
+		return ""
+	}
+	if mm, ok := s.members[m.ID][userID]; ok {
+		return normalizeMemberRole(mm.Role)
+	}
+	if normalizeSharedAccessMode(m.SharedAccessMode) == SharedAccessAllUsers {
+		return MailboxRoleSend
+	}
+	return ""
+}
+
+func (s *MemoryStore) cloneMembersLocked(mailboxID string) []MailboxMember {
+	byUser := s.members[mailboxID]
+	if len(byUser) == 0 {
+		return nil
+	}
+	out := make([]MailboxMember, 0, len(byUser))
+	for _, mm := range byUser {
+		cp := mm
+		if u, ok := s.directoryUsers[mm.UserID]; ok {
+			cp.Email = u.Email
+			cp.DisplayName = u.DisplayName
+		}
+		out = append(out, cp)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Email != out[j].Email {
+			return out[i].Email < out[j].Email
+		}
+		return out[i].UserID < out[j].UserID
+	})
+	return out
 }
 
 func (s *MemoryStore) ListUserMailboxes(_ context.Context, userID string) ([]*Mailbox, error) {
@@ -111,22 +198,53 @@ func (s *MemoryStore) ListUserMailboxes(_ context.Context, userID string) ([]*Ma
 	defer s.mu.RUnlock()
 	var out []*Mailbox
 	for _, m := range s.mailboxes {
-		if m.OwnerUserID == userID || m.IsShared {
-			cp := *m
-			for _, t := range s.threads {
-				if t.MailboxID == m.ID && t.Folder == "inbox" && t.SnoozedUntil == nil && t.UnreadCount > 0 {
-					cp.UnreadCount++
-				}
-			}
-			out = append(out, &cp)
+		role := s.mailboxRoleLocked(userID, m)
+		if role == "" {
+			continue
 		}
+		cp := *m
+		cp.SharedAccessMode = normalizeSharedAccessMode(cp.SharedAccessMode)
+		cp.AccessRole = role
+		for _, t := range s.threads {
+			if t.MailboxID == m.ID && t.Folder == "inbox" && t.SnoozedUntil == nil && t.UnreadCount > 0 {
+				cp.UnreadCount++
+			}
+		}
+		out = append(out, &cp)
 	}
 	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsShared != out[j].IsShared {
+			return !out[i].IsShared
+		}
 		if out[i].IsDefault != out[j].IsDefault {
 			return out[i].IsDefault
 		}
+		return out[i].Address < out[j].Address
+	})
+	return out, nil
+}
+
+func (s *MemoryStore) ListAllMailboxes(_ context.Context) ([]*Mailbox, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*Mailbox, 0, len(s.mailboxes))
+	for _, m := range s.mailboxes {
+		cp := *m
+		cp.SharedAccessMode = normalizeSharedAccessMode(cp.SharedAccessMode)
+		if cp.OwnerUserID != "" {
+			if u, ok := s.directoryUsers[cp.OwnerUserID]; ok {
+				cp.OwnerEmail = u.Email
+				cp.OwnerName = u.DisplayName
+			}
+		}
+		if cp.IsShared {
+			cp.Members = s.cloneMembersLocked(cp.ID)
+		}
+		out = append(out, &cp)
+	}
+	sort.Slice(out, func(i, j int) bool {
 		if out[i].IsShared != out[j].IsShared {
-			return !out[i].IsShared
+			return out[i].IsShared
 		}
 		return out[i].Address < out[j].Address
 	})
@@ -141,6 +259,10 @@ func (s *MemoryStore) GetMailbox(_ context.Context, id string) (*Mailbox, error)
 		return nil, ErrNotFound
 	}
 	cp := *m
+	cp.SharedAccessMode = normalizeSharedAccessMode(cp.SharedAccessMode)
+	if cp.IsShared {
+		cp.Members = s.cloneMembersLocked(cp.ID)
+	}
 	return &cp, nil
 }
 
@@ -151,6 +273,7 @@ func (s *MemoryStore) GetMailboxByAddress(_ context.Context, address string) (*M
 	for _, m := range s.mailboxes {
 		if strings.ToLower(m.Address) == addr {
 			cp := *m
+			cp.SharedAccessMode = normalizeSharedAccessMode(cp.SharedAccessMode)
 			return &cp, nil
 		}
 	}
@@ -163,6 +286,7 @@ func (s *MemoryStore) GetCatchAllMailbox(_ context.Context) (*Mailbox, error) {
 	for _, m := range s.mailboxes {
 		if m.IsCatchAll {
 			cp := *m
+			cp.SharedAccessMode = normalizeSharedAccessMode(cp.SharedAccessMode)
 			return &cp, nil
 		}
 	}
@@ -183,6 +307,13 @@ func (s *MemoryStore) CreateMailbox(_ context.Context, m *Mailbox) (*Mailbox, er
 		cp.ID = newUUID()
 	}
 	cp.Address = addr
+	cp.AssignedEmail = strings.ToLower(strings.TrimSpace(cp.AssignedEmail))
+	cp.SharedAccessMode = normalizeSharedAccessMode(cp.SharedAccessMode)
+	if cp.IsShared {
+		cp.OwnerUserID = ""
+		cp.AssignedEmail = ""
+		cp.IsDefault = false
+	}
 	now := time.Now().UTC()
 	cp.CreatedAt = now
 	cp.UpdatedAt = now
@@ -193,7 +324,7 @@ func (s *MemoryStore) CreateMailbox(_ context.Context, m *Mailbox) (*Mailbox, er
 	}
 	if cp.IsDefault && cp.OwnerUserID != "" {
 		for _, ex := range s.mailboxes {
-			if ex.OwnerUserID == cp.OwnerUserID {
+			if !ex.IsShared && ex.OwnerUserID == cp.OwnerUserID {
 				ex.IsDefault = false
 			}
 		}
@@ -215,23 +346,37 @@ func (s *MemoryStore) UpdateMailbox(_ context.Context, m *Mailbox) (*Mailbox, er
 			other.IsCatchAll = false
 		}
 	}
-	if m.IsDefault && m.OwnerUserID != "" {
+	ownerID := m.OwnerUserID
+	assignedEmail := strings.ToLower(strings.TrimSpace(m.AssignedEmail))
+	isDefault := m.IsDefault
+	if m.IsShared {
+		ownerID = ""
+		assignedEmail = ""
+		isDefault = false
+	}
+	if isDefault && ownerID != "" {
 		for _, other := range s.mailboxes {
-			if other.OwnerUserID == m.OwnerUserID {
+			if !other.IsShared && other.OwnerUserID == ownerID {
 				other.IsDefault = false
 			}
 		}
 	}
 	ex.DisplayName = m.DisplayName
 	ex.Signature = m.Signature
+	ex.OwnerUserID = ownerID
+	ex.AssignedEmail = assignedEmail
 	ex.IsShared = m.IsShared
+	ex.SharedAccessMode = normalizeSharedAccessMode(m.SharedAccessMode)
 	ex.IsCatchAll = m.IsCatchAll
-	ex.IsDefault = m.IsDefault
+	ex.IsDefault = isDefault
 	if m.TelnyxInboxID != "" {
 		ex.TelnyxInboxID = m.TelnyxInboxID
 	}
 	ex.UpdatedAt = time.Now().UTC()
 	out := *ex
+	if out.IsShared {
+		out.Members = s.cloneMembersLocked(out.ID)
+	}
 	return &out, nil
 }
 
@@ -242,17 +387,101 @@ func (s *MemoryStore) DeleteMailbox(_ context.Context, id string) error {
 		return ErrNotFound
 	}
 	delete(s.mailboxes, id)
+	delete(s.members, id)
 	return nil
 }
 
+func (s *MemoryStore) BindPreassignedMailboxes(_ context.Context, userID, email string) (int, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if userID == "" || email == "" {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	hasDefault := false
+	for _, m := range s.mailboxes {
+		if !m.IsShared && m.OwnerUserID == userID && m.IsDefault {
+			hasDefault = true
+			break
+		}
+	}
+	bound := 0
+	for _, m := range s.mailboxes {
+		if !m.IsShared && m.OwnerUserID == "" && strings.EqualFold(m.AssignedEmail, email) {
+			m.OwnerUserID = userID
+			m.AssignedEmail = ""
+			if !hasDefault {
+				m.IsDefault = true
+				hasDefault = true
+			}
+			m.UpdatedAt = time.Now().UTC()
+			bound++
+		}
+	}
+	return bound, nil
+}
+
 func (s *MemoryStore) UserHasMailboxAccess(_ context.Context, userID, mailboxID string) (bool, error) {
+	role, err := s.UserMailboxRole(context.Background(), userID, mailboxID)
+	return role != "", err
+}
+
+func (s *MemoryStore) UserMailboxRole(_ context.Context, userID, mailboxID string) (string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	m, ok := s.mailboxes[mailboxID]
 	if !ok {
-		return false, nil
+		return "", nil
 	}
-	return m.OwnerUserID == userID || m.IsShared, nil
+	return s.mailboxRoleLocked(userID, m), nil
+}
+
+func (s *MemoryStore) ListMailboxMembers(_ context.Context, mailboxID string) ([]MailboxMember, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cloneMembersLocked(mailboxID), nil
+}
+
+func (s *MemoryStore) SetMailboxMembers(_ context.Context, mailboxID string, members []MailboxMember) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.mailboxes[mailboxID]; !ok {
+		return ErrNotFound
+	}
+	next := make(map[string]MailboxMember, len(members))
+	now := time.Now().UTC()
+	for _, mm := range members {
+		uid := strings.TrimSpace(mm.UserID)
+		if uid == "" {
+			continue
+		}
+		next[uid] = MailboxMember{
+			MailboxID: mailboxID,
+			UserID:    uid,
+			Role:      normalizeMemberRole(mm.Role),
+			CreatedAt: now,
+		}
+	}
+	s.members[mailboxID] = next
+	return nil
+}
+
+func (s *MemoryStore) ListDirectoryUsers(_ context.Context) ([]DirectoryUser, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]DirectoryUser, 0, len(s.directoryUsers))
+	for _, u := range s.directoryUsers {
+		if u.Active {
+			out = append(out, u)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if strings.ToLower(out[i].DisplayName) != strings.ToLower(out[j].DisplayName) {
+			return strings.ToLower(out[i].DisplayName) < strings.ToLower(out[j].DisplayName)
+		}
+		return out[i].Email < out[j].Email
+	})
+	return out, nil
 }
 
 func (s *MemoryStore) ListMailboxUserIDs(_ context.Context, mailboxID string) ([]string, error) {
@@ -262,10 +491,29 @@ func (s *MemoryStore) ListMailboxUserIDs(_ context.Context, mailboxID string) ([
 	if !ok {
 		return nil, nil
 	}
-	if m.OwnerUserID != "" {
-		return []string{m.OwnerUserID}, nil
+	if !m.IsShared {
+		if m.OwnerUserID != "" {
+			return []string{m.OwnerUserID}, nil
+		}
+		return nil, nil
 	}
-	return nil, nil
+	seen := make(map[string]bool)
+	if normalizeSharedAccessMode(m.SharedAccessMode) == SharedAccessAllUsers {
+		for _, u := range s.directoryUsers {
+			if u.Active {
+				seen[u.ID] = true
+			}
+		}
+	}
+	for uid := range s.members[m.ID] {
+		seen[uid] = true
+	}
+	out := make([]string, 0, len(seen))
+	for uid := range seen {
+		out = append(out, uid)
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 func (s *MemoryStore) ListLabels(_ context.Context, userID string) ([]*Label, error) {
@@ -331,7 +579,7 @@ func (s *MemoryStore) DeleteLabel(_ context.Context, userID, labelID string) err
 func (s *MemoryStore) allowedMailboxesLocked(userID, mailboxID string) map[string]*Mailbox {
 	allowed := make(map[string]*Mailbox)
 	for _, m := range s.mailboxes {
-		if m.OwnerUserID == userID || m.IsShared {
+		if s.mailboxRoleLocked(userID, m) != "" {
 			if mailboxID == "" || m.ID == mailboxID {
 				allowed[m.ID] = m
 			}
