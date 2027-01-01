@@ -54,6 +54,9 @@
   let draftInstruction = $state('');
   let replyError = $state('');
 
+  const threadMailbox = $derived(mailboxes.find((m) => m.id === detail.thread.mailbox_id));
+  const canReply = $derived((threadMailbox?.access_role ?? 'send') !== 'read');
+
   $effect(() => {
     const msgs = detail.messages;
     const init: Record<string, boolean> = {};
@@ -393,8 +396,12 @@
             {/if}
 
             <div class="msg-actions">
-              <button type="button" class="btn" onclick={() => (replyMode = 'reply')}>↩ Reply</button>
-              <button type="button" class="btn" onclick={() => (replyMode = 'reply_all')}>↩↩ Reply all</button>
+              {#if canReply}
+                <button type="button" class="btn" onclick={() => (replyMode = 'reply')}>↩ Reply</button>
+                <button type="button" class="btn" onclick={() => (replyMode = 'reply_all')}>↩↩ Reply all</button>
+              {:else}
+                <span class="pill">Read-only shared mailbox</span>
+              {/if}
               <button type="button" class="btn" onclick={() => onForward(msg)}>↪ Forward</button>
             </div>
           </div>

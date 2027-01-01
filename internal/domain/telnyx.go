@@ -46,6 +46,7 @@ type MailTransport interface {
 	Name() string
 	Send(ctx context.Context, req OutboundMailRequest) (externalID string, err error)
 	CreateInbox(ctx context.Context, username, domainID string) (inboxID string, err error)
+	ListInboxMessages(ctx context.Context, inboxID string, limit int) ([]TelnyxWebhookPayload, error)
 	FetchSafeURL(ctx context.Context, rawURL string, maxBytes int64) ([]byte, string, error)
 }
 
@@ -203,6 +204,41 @@ func (c *TelnyxClient) CreateInbox(ctx context.Context, username, domainID strin
 	return out.Data.ID, nil
 }
 
+// ListInboxMessages fetches recent messages from GET /v2/email_inboxes/{inboxID}/messages as a periodic
+// self-healing fallback for missed inbound webhooks.
+func (c *TelnyxClient) ListInboxMessages(ctx context.Context, inboxID string, limit int) ([]TelnyxWebhookPayload, error) {
+	if c.APIKey == "" || strings.TrimSpace(inboxID) == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 25
+	}
+	endpoint := fmt.Sprintf("%s/v2/email_inboxes/%s/messages?page[size]=%d",
+		c.baseURL(), url.PathEscape(strings.TrimSpace(inboxID)), limit)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
+	httpReq.Header.Set("Accept", "application/json")
+	resp, err := c.client().Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("telnyx list inbox messages failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("telnyx list inbox messages HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	var out struct {
+		Data []TelnyxWebhookPayload `json:"data"`
+	}
+	if err := json.Unmarshal(respBody, &out); err != nil {
+		return nil, fmt.Errorf("decode telnyx inbox messages: %w", err)
+	}
+	return out.Data, nil
+}
+
 // IsAllowedTelnyxBodyHost strictly restricts offloaded URL fetching to Telnyx-owned HTTPS hosts (SSRF guard).
 func IsAllowedTelnyxBodyHost(rawURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
@@ -351,45 +387,52 @@ func (l *TelnyxAddressList) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// TelnyxAttachmentPayload represents an attachment inside a Telnyx webhook or inbox message response.
+type TelnyxAttachmentPayload struct {
+	Filename    string `json:"filename"`
+	ContentType string `json:"content_type"`
+	SizeBytes   int64  `json:"size_bytes"`
+	URL         string `json:"url"`
+	Content     string `json:"content"`
+	Disposition string `json:"disposition"`
+	ContentID   string `json:"content_id"`
+}
+
+// TelnyxWebhookPayload represents the payload of a Telnyx email event or inbox message listing item.
+type TelnyxWebhookPayload struct {
+	ID              string                    `json:"id"`
+	MessageID       string                    `json:"message_id"`
+	MessageIDHeader string                    `json:"message_id_header"`
+	InReplyTo       string                    `json:"in_reply_to"`
+	References      []string                  `json:"references"`
+	InboxID         string                    `json:"inbox_id"`
+	Direction       string                    `json:"direction"`
+	Status          string                    `json:"status"`
+	From            TelnyxAddressOrString     `json:"from"`
+	To              TelnyxAddressList         `json:"to"`
+	Cc              TelnyxAddressList         `json:"cc"`
+	ReplyTo         string                    `json:"reply_to"`
+	Subject         string                    `json:"subject"`
+	ReplyText       string                    `json:"reply_text"`
+	TextBody        string                    `json:"text_body"`
+	HTMLBody        string                    `json:"html_body"`
+	TextBodyURL     string                    `json:"text_body_url"`
+	HTMLBodyURL     string                    `json:"html_body_url"`
+	Headers         map[string]string         `json:"headers"`
+	Attachments     []TelnyxAttachmentPayload `json:"attachments"`
+	ErrorEvidence   *struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error_evidence"`
+}
+
 // TelnyxWebhookEnvelope parses Telnyx v2 email.received and email.* delivery lifecycle events.
 type TelnyxWebhookEnvelope struct {
 	Data struct {
-		ID                 string `json:"id"`
-		EventType          string `json:"event_type"`
-		CanonicalEventType string `json:"canonical_event_type"`
-		OccurredAt         string `json:"occurred_at"`
-		Payload            struct {
-			ID              string                `json:"id"`
-			MessageID       string                `json:"message_id"`
-			MessageIDHeader string                `json:"message_id_header"`
-			InReplyTo       string                `json:"in_reply_to"`
-			References      []string              `json:"references"`
-			InboxID         string                `json:"inbox_id"`
-			Status          string                `json:"status"`
-			From            TelnyxAddressOrString `json:"from"`
-			To              TelnyxAddressList     `json:"to"`
-			Cc              TelnyxAddressList     `json:"cc"`
-			ReplyTo         string                `json:"reply_to"`
-			Subject         string                `json:"subject"`
-			ReplyText       string                `json:"reply_text"`
-			TextBody        string                `json:"text_body"`
-			HTMLBody        string                `json:"html_body"`
-			TextBodyURL     string                `json:"text_body_url"`
-			HTMLBodyURL     string                `json:"html_body_url"`
-			Headers         map[string]string     `json:"headers"`
-			Attachments     []struct {
-				Filename    string `json:"filename"`
-				ContentType string `json:"content_type"`
-				SizeBytes   int64  `json:"size_bytes"`
-				URL         string `json:"url"`
-				Content     string `json:"content"`
-				Disposition string `json:"disposition"`
-				ContentID   string `json:"content_id"`
-			} `json:"attachments"`
-			ErrorEvidence *struct {
-				Code    string `json:"code"`
-				Message string `json:"message"`
-			} `json:"error_evidence"`
-		} `json:"payload"`
+		ID                 string               `json:"id"`
+		EventType          string               `json:"event_type"`
+		CanonicalEventType string               `json:"canonical_event_type"`
+		OccurredAt         string               `json:"occurred_at"`
+		Payload            TelnyxWebhookPayload `json:"payload"`
 	} `json:"data"`
 }

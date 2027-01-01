@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
@@ -19,28 +20,34 @@ import (
 
 // Options configures the email domain Service.
 type Options struct {
-	EmailDomain    string
-	TelnyxDomainID string
-	Store          Store
-	Transport      MailTransport
-	MediaStore     *media.Store
-	Broker         *sse.Broker
-	NotifySvc      *notify.Service
-	AI             *AIHelper
-	Logger         *slog.Logger
+	EmailDomain       string
+	TelnyxDomainID    string
+	InboxSyncInterval time.Duration
+	Store             Store
+	AuthStore         auth.Store
+	Transport         MailTransport
+	MediaStore        *media.Store
+	Broker            *sse.Broker
+	NotifySvc         *notify.Service
+	AI                *AIHelper
+	Logger            *slog.Logger
 }
 
 // Service coordinates mailbox provisioning, inbound webhooks, outbound dispatch, Undo-Send, Snooze, rules, AI, and live notifications.
 type Service struct {
-	emailDomain    string
-	telnyxDomainID string
-	store          Store
-	transport      MailTransport
-	mediaStore     *media.Store
-	broker         *sse.Broker
-	notifySvc      *notify.Service
-	ai             *AIHelper
-	logger         *slog.Logger
+	emailDomain       string
+	telnyxDomainID    string
+	inboxSyncInterval time.Duration
+	syncMu            sync.Mutex
+	lastInboxSync     time.Time
+	store             Store
+	authStore         auth.Store
+	transport         MailTransport
+	mediaStore        *media.Store
+	broker            *sse.Broker
+	notifySvc         *notify.Service
+	ai                *AIHelper
+	logger            *slog.Logger
 }
 
 // NewService creates a domain email Service.
@@ -65,16 +72,42 @@ func NewService(opts Options) *Service {
 	if ai == nil {
 		ai = NewAIHelper("", "")
 	}
+	syncInterval := opts.InboxSyncInterval
+	if syncInterval <= 0 {
+		syncInterval = 2 * time.Minute
+	}
 	return &Service{
-		emailDomain:    dom,
-		telnyxDomainID: strings.TrimSpace(opts.TelnyxDomainID),
-		store:          store,
-		transport:      transport,
-		mediaStore:     opts.MediaStore,
-		broker:         opts.Broker,
-		notifySvc:      opts.NotifySvc,
-		ai:             ai,
-		logger:         logger,
+		emailDomain:       dom,
+		telnyxDomainID:    strings.TrimSpace(opts.TelnyxDomainID),
+		inboxSyncInterval: syncInterval,
+		store:             store,
+		authStore:         opts.AuthStore,
+		transport:         transport,
+		mediaStore:        opts.MediaStore,
+		broker:            opts.Broker,
+		notifySvc:         opts.NotifySvc,
+		ai:                ai,
+		logger:            logger,
+	}
+}
+
+// SetAuthStore wires an auth.Store so admin pre-assignment can resolve existing auth.users by email.
+func (s *Service) SetAuthStore(authStore auth.Store) {
+	s.authStore = authStore
+}
+
+func (s *Service) registerUserInMemoryStore(u *auth.User) {
+	if u == nil {
+		return
+	}
+	if ms, ok := s.store.(*MemoryStore); ok {
+		ms.RegisterDirectoryUser(DirectoryUser{
+			ID:          u.ID,
+			Email:       u.Email,
+			DisplayName: u.DisplayName,
+			Role:        u.Role,
+			Active:      u.Active,
+		})
 	}
 }
 
@@ -83,37 +116,171 @@ func (s *Service) EmailDomain() string {
 	return s.emailDomain
 }
 
-// EnsureUserMailbox auto-provisions a default personal mailbox on first sign-in if the user has none yet.
-func (s *Service) EnsureUserMailbox(ctx context.Context, user *auth.User) ([]*Mailbox, error) {
+// SyncUserMailboxes binds any admin pre-assigned mailboxes matching user.Email and lists all mailboxes
+// the user is authorized to access. It NEVER auto-creates a personal mailbox; instead it reports
+// needsOnboarding=true and a unique suggestedAlias when the user has no personal mailbox yet.
+func (s *Service) SyncUserMailboxes(ctx context.Context, user *auth.User) ([]*Mailbox, bool, string, error) {
+	if user == nil {
+		return nil, false, "", ErrForbidden
+	}
+	s.registerUserInMemoryStore(user)
+	_, _ = s.store.BindPreassignedMailboxes(ctx, user.ID, user.Email)
 	list, err := s.store.ListUserMailboxes(ctx, user.ID)
 	if err != nil {
-		return nil, err
+		return nil, false, "", err
 	}
 	hasPersonal := false
 	for _, m := range list {
-		if m.OwnerUserID == user.ID {
+		if !m.IsShared && m.OwnerUserID == user.ID {
 			hasPersonal = true
 			break
 		}
 	}
+	suggested := ""
 	if !hasPersonal {
-		local := deriveLocalPart(user.DisplayName, user.Email)
-		addr := local + "@" + s.emailDomain
-		if _, err := s.store.GetMailboxByAddress(ctx, addr); err == nil {
-			addr = local + "-" + randomHex(2) + "@" + s.emailDomain
+		suggested = s.SuggestAlias(ctx, user)
+	}
+	return list, !hasPersonal, suggested, nil
+}
+
+// SuggestAlias picks an available default local-part suggestion for first-sign-in onboarding.
+func (s *Service) SuggestAlias(ctx context.Context, user *auth.User) string {
+	base := deriveLocalPart(user.DisplayName, user.Email)
+	if _, err := s.store.GetMailboxByAddress(ctx, base+"@"+s.emailDomain); err != nil {
+		return base
+	}
+	for i := 2; i <= 50; i++ {
+		cand := fmt.Sprintf("%s%d", base, i)
+		if _, err := s.store.GetMailboxByAddress(ctx, cand+"@"+s.emailDomain); err != nil {
+			return cand
 		}
-		mb, err := s.store.CreateMailbox(ctx, &Mailbox{
-			Address:     addr,
-			DisplayName: firstNonEmpty(user.DisplayName, local),
-			OwnerUserID: user.ID,
-			IsDefault:   true,
-			IsCatchAll:  len(list) == 0 && user.Role == "admin",
-		})
-		if err == nil {
-			if inboxID, iErr := s.transport.CreateInbox(ctx, local, s.telnyxDomainID); iErr == nil && inboxID != "" {
-				mb.TelnyxInboxID = inboxID
-				_, _ = s.store.UpdateMailbox(ctx, mb)
+	}
+	return base + "-" + randomHex(2)
+}
+
+// AliasAvailability describes validation and uniqueness status for a candidate mailbox alias.
+type AliasAvailability struct {
+	Alias     string `json:"alias"`
+	Address   string `json:"address"`
+	Valid     bool   `json:"valid"`
+	Available bool   `json:"available"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// CheckAliasAvailability validates local-part syntax and checks live uniqueness against core.mailboxes.
+func (s *Service) CheckAliasAvailability(ctx context.Context, raw string) AliasAvailability {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return AliasAvailability{Valid: false, Available: false, Reason: "Enter an email alias"}
+	}
+	localRaw := trimmed
+	if strings.Contains(trimmed, "@") {
+		parts := strings.SplitN(trimmed, "@", 2)
+		if parts[1] != s.emailDomain {
+			return AliasAvailability{
+				Alias:     parts[0],
+				Valid:     false,
+				Available: false,
+				Reason:    fmt.Sprintf("Domain must be @%s", s.emailDomain),
 			}
+		}
+		localRaw = parts[0]
+	}
+	clean := sanitizeLocalPart(localRaw)
+	if clean == "" || clean != localRaw {
+		return AliasAvailability{
+			Alias:     clean,
+			Valid:     false,
+			Available: false,
+			Reason:    "Use letters, numbers, dots, hyphens, or underscores (no spaces or leading/trailing punctuation)",
+		}
+	}
+	if len(clean) > 64 {
+		return AliasAvailability{
+			Alias:     clean,
+			Valid:     false,
+			Available: false,
+			Reason:    "Alias must be 64 characters or fewer",
+		}
+	}
+	addr := clean + "@" + s.emailDomain
+	if _, err := s.store.GetMailboxByAddress(ctx, addr); err == nil {
+		return AliasAvailability{
+			Alias:     clean,
+			Address:   addr,
+			Valid:     true,
+			Available: false,
+			Reason:    "This address is already taken",
+		}
+	}
+	return AliasAvailability{
+		Alias:     clean,
+		Address:   addr,
+		Valid:     true,
+		Available: true,
+	}
+}
+
+// ClaimPersonalMailbox creates a user's personal <alias>@<domain> mailbox during first-sign-in onboarding,
+// provisioning the Telnyx inbox and marking it as their personal default sender.
+func (s *Service) ClaimPersonalMailbox(ctx context.Context, user *auth.User, rawAlias, displayName string) (*Mailbox, error) {
+	if user == nil {
+		return nil, ErrForbidden
+	}
+	s.registerUserInMemoryStore(user)
+	_, _ = s.store.BindPreassignedMailboxes(ctx, user.ID, user.Email)
+
+	chk := s.CheckAliasAvailability(ctx, rawAlias)
+	if !chk.Valid {
+		return nil, errors.New(chk.Reason)
+	}
+	if !chk.Available {
+		return nil, ErrConflict
+	}
+
+	existing, err := s.store.ListUserMailboxes(ctx, user.ID)
+	if err != nil {
+		return nil, err
+	}
+	hasPersonalDefault := false
+	for _, m := range existing {
+		if !m.IsShared && m.OwnerUserID == user.ID && m.IsDefault {
+			hasPersonalDefault = true
+			break
+		}
+	}
+
+	mb, err := s.store.CreateMailbox(ctx, &Mailbox{
+		Address:          chk.Address,
+		DisplayName:      firstNonEmpty(strings.TrimSpace(displayName), user.DisplayName, chk.Alias),
+		OwnerUserID:      user.ID,
+		IsShared:         false,
+		SharedAccessMode: SharedAccessSelectedUsers,
+		IsDefault:        !hasPersonalDefault,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if inboxID, iErr := s.transport.CreateInbox(ctx, chk.Alias, s.telnyxDomainID); iErr == nil && inboxID != "" {
+		mb.TelnyxInboxID = inboxID
+		if updated, uErr := s.store.UpdateMailbox(ctx, mb); uErr == nil {
+			mb = updated
+		}
+	}
+	mb.AccessRole = MailboxRoleOwner
+	return mb, nil
+}
+
+// EnsureUserMailbox provisions a default personal mailbox if the user has none yet.
+// Retained for programmatic/CLI callers and legacy tests; interactive HTTP sign-in uses SyncUserMailboxes + ClaimPersonalMailbox.
+func (s *Service) EnsureUserMailbox(ctx context.Context, user *auth.User) ([]*Mailbox, error) {
+	list, needsOnboarding, suggested, err := s.SyncUserMailboxes(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	if needsOnboarding {
+		mb, cErr := s.ClaimPersonalMailbox(ctx, user, suggested, user.DisplayName)
+		if cErr == nil {
 			list = append([]*Mailbox{mb}, list...)
 		}
 	}
@@ -146,74 +313,299 @@ func sanitizeLocalPart(s string) string {
 	return strings.Trim(b.String(), ".-_+")
 }
 
+// CreateMailboxOptions configures creating a personal, pre-assigned, or shared mailbox.
+type CreateMailboxOptions struct {
+	Address          string          `json:"address"`
+	DisplayName      string          `json:"display_name"`
+	Signature        string          `json:"signature"`
+	IsShared         bool            `json:"is_shared"`
+	SharedAccessMode string          `json:"shared_access_mode"`
+	IsCatchAll       bool            `json:"is_catch_all"`
+	OwnerUserID      string          `json:"owner_user_id"`
+	AssignedEmail    string          `json:"assigned_email"`
+	Members          []MailboxMember `json:"members"`
+}
+
+// UpdateMailboxOptions configures updating metadata, ownership, pre-assignment, or shared permissions.
+type UpdateMailboxOptions struct {
+	DisplayName      *string          `json:"display_name"`
+	Signature        *string          `json:"signature"`
+	IsDefault        *bool            `json:"is_default"`
+	IsCatchAll       *bool            `json:"is_catch_all"`
+	IsShared         *bool            `json:"is_shared"`
+	SharedAccessMode *string          `json:"shared_access_mode"`
+	OwnerUserID      *string          `json:"owner_user_id"`
+	AssignedEmail    *string          `json:"assigned_email"`
+	Members          *[]MailboxMember `json:"members"`
+}
+
 // CreateMailbox adds a new personal or shared email address on the configured domain.
 func (s *Service) CreateMailbox(ctx context.Context, user *auth.User, localOrAddr, displayName, signature string, isShared, isCatchAll bool) (*Mailbox, error) {
-	if isShared && user.Role != "admin" {
+	mode := SharedAccessSelectedUsers
+	if isShared {
+		mode = SharedAccessAllUsers
+	}
+	return s.CreateMailboxWithOptions(ctx, user, CreateMailboxOptions{
+		Address:          localOrAddr,
+		DisplayName:      displayName,
+		Signature:        signature,
+		IsShared:         isShared,
+		SharedAccessMode: mode,
+		IsCatchAll:       isCatchAll,
+	})
+}
+
+// CreateMailboxWithOptions creates a personal, admin-assigned, or shared mailbox with explicit access settings.
+func (s *Service) CreateMailboxWithOptions(ctx context.Context, user *auth.User, opts CreateMailboxOptions) (*Mailbox, error) {
+	if user == nil {
 		return nil, ErrForbidden
 	}
-	if isCatchAll && user.Role != "admin" {
+	s.registerUserInMemoryStore(user)
+	if (opts.IsShared || opts.IsCatchAll || strings.TrimSpace(opts.OwnerUserID) != "" || strings.TrimSpace(opts.AssignedEmail) != "") && user.Role != "admin" {
 		return nil, ErrForbidden
 	}
-	raw := strings.ToLower(strings.TrimSpace(localOrAddr))
-	var local, addr string
-	if strings.Contains(raw, "@") {
-		parts := strings.SplitN(raw, "@", 2)
-		if parts[1] != s.emailDomain {
-			return nil, fmt.Errorf("address domain must be @%s", s.emailDomain)
-		}
-		local = sanitizeLocalPart(parts[0])
-	} else {
-		local = sanitizeLocalPart(raw)
+
+	chk := s.CheckAliasAvailability(ctx, opts.Address)
+	if !chk.Valid {
+		return nil, errors.New(chk.Reason)
 	}
-	if local == "" {
-		return nil, errors.New("valid mailbox local part is required")
+	if !chk.Available {
+		return nil, ErrConflict
 	}
-	addr = local + "@" + s.emailDomain
 
 	ownerID := user.ID
-	if isShared {
+	assignedEmail := ""
+	isDefault := false
+	accessMode := SharedAccessSelectedUsers
+
+	if opts.IsShared {
 		ownerID = ""
+		accessMode = normalizeSharedAccessMode(opts.SharedAccessMode)
+	} else {
+		if strings.TrimSpace(opts.OwnerUserID) != "" {
+			ownerID = strings.TrimSpace(opts.OwnerUserID)
+		} else if strings.TrimSpace(opts.AssignedEmail) != "" {
+			normEmail := strings.ToLower(strings.TrimSpace(opts.AssignedEmail))
+			ownerID = ""
+			assignedEmail = normEmail
+			// If a user with this email is already registered, bind immediately!
+			if u, err := s.lookupUserByEmail(ctx, normEmail); err == nil && u != nil {
+				ownerID = u.ID
+				assignedEmail = ""
+			}
+		}
+		if ownerID != "" {
+			existing, _ := s.store.ListUserMailboxes(ctx, ownerID)
+			hasPersonalDefault := false
+			for _, ex := range existing {
+				if !ex.IsShared && ex.OwnerUserID == ownerID && ex.IsDefault {
+					hasPersonalDefault = true
+					break
+				}
+			}
+			isDefault = !hasPersonalDefault
+		}
 	}
+
 	mb, err := s.store.CreateMailbox(ctx, &Mailbox{
-		Address:     addr,
-		DisplayName: firstNonEmpty(displayName, local),
-		OwnerUserID: ownerID,
-		IsShared:    isShared,
-		IsCatchAll:  isCatchAll,
-		Signature:   strings.TrimSpace(signature),
+		Address:          chk.Address,
+		DisplayName:      firstNonEmpty(strings.TrimSpace(opts.DisplayName), chk.Alias),
+		OwnerUserID:      ownerID,
+		AssignedEmail:    assignedEmail,
+		IsShared:         opts.IsShared,
+		SharedAccessMode: accessMode,
+		IsCatchAll:       opts.IsCatchAll,
+		IsDefault:        isDefault,
+		Signature:        strings.TrimSpace(opts.Signature),
 	})
 	if err != nil {
 		return nil, err
 	}
-	if inboxID, iErr := s.transport.CreateInbox(ctx, local, s.telnyxDomainID); iErr == nil && inboxID != "" {
+	if opts.IsShared && len(opts.Members) > 0 {
+		if err := s.store.SetMailboxMembers(ctx, mb.ID, opts.Members); err != nil {
+			return nil, err
+		}
+		mb.Members, _ = s.store.ListMailboxMembers(ctx, mb.ID)
+	}
+	if inboxID, iErr := s.transport.CreateInbox(ctx, chk.Alias, s.telnyxDomainID); iErr == nil && inboxID != "" {
 		mb.TelnyxInboxID = inboxID
-		mb, _ = s.store.UpdateMailbox(ctx, mb)
+		if updated, uErr := s.store.UpdateMailbox(ctx, mb); uErr == nil {
+			mb = updated
+		}
 	}
 	return mb, nil
 }
 
+// UpdateMailboxWithOptions updates mailbox metadata, admin ownership/pre-assignment, or shared permissions.
+func (s *Service) UpdateMailboxWithOptions(ctx context.Context, user *auth.User, mailboxID string, opts UpdateMailboxOptions) (*Mailbox, error) {
+	if user == nil {
+		return nil, ErrForbidden
+	}
+	s.registerUserInMemoryStore(user)
+	mb, err := s.store.GetMailbox(ctx, mailboxID)
+	if err != nil {
+		return nil, err
+	}
+
+	isAdmin := user.Role == "admin"
+	role, _ := s.store.UserMailboxRole(ctx, user.ID, mb.ID)
+	canManage := isAdmin || role == MailboxRoleOwner || role == MailboxRoleManage
+	if !canManage {
+		return nil, ErrForbidden
+	}
+
+	if opts.DisplayName != nil {
+		mb.DisplayName = strings.TrimSpace(*opts.DisplayName)
+	}
+	if opts.Signature != nil {
+		mb.Signature = *opts.Signature
+	}
+	if opts.IsDefault != nil && !mb.IsShared && (mb.OwnerUserID == user.ID || isAdmin) {
+		mb.IsDefault = *opts.IsDefault
+	}
+	if isAdmin {
+		if opts.IsCatchAll != nil {
+			mb.IsCatchAll = *opts.IsCatchAll
+		}
+		if opts.IsShared != nil {
+			mb.IsShared = *opts.IsShared
+		}
+		if opts.SharedAccessMode != nil {
+			mb.SharedAccessMode = normalizeSharedAccessMode(*opts.SharedAccessMode)
+		}
+		if !mb.IsShared {
+			if opts.OwnerUserID != nil {
+				mb.OwnerUserID = strings.TrimSpace(*opts.OwnerUserID)
+				if mb.OwnerUserID != "" {
+					mb.AssignedEmail = ""
+				}
+			}
+			if opts.AssignedEmail != nil {
+				normEmail := strings.ToLower(strings.TrimSpace(*opts.AssignedEmail))
+				if normEmail == "" {
+					mb.AssignedEmail = ""
+				} else if target, err := s.lookupUserByEmail(ctx, normEmail); err == nil && target != nil {
+					mb.OwnerUserID = target.ID
+					mb.AssignedEmail = ""
+				} else {
+					mb.OwnerUserID = ""
+					mb.AssignedEmail = normEmail
+					mb.IsDefault = false
+				}
+			}
+		} else {
+			mb.OwnerUserID = ""
+			mb.AssignedEmail = ""
+			mb.IsDefault = false
+		}
+	}
+
+	updated, err := s.store.UpdateMailbox(ctx, mb)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Members != nil && updated.IsShared {
+		if err := s.store.SetMailboxMembers(ctx, updated.ID, *opts.Members); err != nil {
+			return nil, err
+		}
+		updated.Members, _ = s.store.ListMailboxMembers(ctx, updated.ID)
+	}
+	return updated, nil
+}
+
+func (s *Service) lookupUserByEmail(ctx context.Context, email string) (*DirectoryUser, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return nil, ErrNotFound
+	}
+	if s.authStore != nil {
+		if u, err := s.authStore.GetUserByEmail(ctx, email); err == nil && u != nil {
+			s.registerUserInMemoryStore(u)
+			return &DirectoryUser{
+				ID:          u.ID,
+				Email:       u.Email,
+				DisplayName: u.DisplayName,
+				Role:        u.Role,
+				Active:      u.Active,
+			}, nil
+		}
+	}
+	users, err := s.store.ListDirectoryUsers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range users {
+		if strings.EqualFold(users[i].Email, email) {
+			return &users[i], nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
 // ComposeOrSend saves a draft or queues an outbound email (supporting Undo-Send and Scheduled Send).
 func (s *Service) ComposeOrSend(ctx context.Context, user *auth.User, req ComposeRequest) (*Message, *Thread, error) {
-	mailboxes, err := s.EnsureUserMailbox(ctx, user)
+	mailboxes, _, _, err := s.SyncUserMailboxes(ctx, user)
 	if err != nil {
 		return nil, nil, err
 	}
-	var mb *Mailbox
-	for _, candidate := range mailboxes {
-		if req.MailboxID != "" && candidate.ID == req.MailboxID {
-			mb = candidate
-			break
+
+	var thread *Thread
+	var refs []string
+	inReplyTo := strings.TrimSpace(req.InReplyTo)
+	if req.ThreadID != "" {
+		detail, err := s.store.GetThread(ctx, req.ThreadID)
+		if err != nil {
+			return nil, nil, err
 		}
-		if req.MailboxID == "" && candidate.IsDefault {
-			mb = candidate
-			break
+		role, err := s.store.UserMailboxRole(ctx, user.ID, detail.Thread.MailboxID)
+		if err != nil || !canSendWithRole(role) {
+			return nil, nil, ErrForbidden
+		}
+		thread = detail.Thread
+		if req.MailboxID == "" {
+			req.MailboxID = detail.Thread.MailboxID
+		}
+		for _, m := range detail.Messages {
+			if m.RFCMessageID != "" {
+				refs = append(refs, m.RFCMessageID)
+				if inReplyTo == "" {
+					inReplyTo = m.RFCMessageID
+				}
+			}
 		}
 	}
-	if mb == nil && len(mailboxes) > 0 {
-		mb = mailboxes[0]
+
+	var mb *Mailbox
+	if req.MailboxID != "" {
+		role, err := s.store.UserMailboxRole(ctx, user.ID, req.MailboxID)
+		if err != nil || !canSendWithRole(role) {
+			return nil, nil, ErrForbidden
+		}
+		for _, candidate := range mailboxes {
+			if candidate.ID == req.MailboxID {
+				mb = candidate
+				break
+			}
+		}
+	} else {
+		// Prefer user's default personal mailbox, then any sendable mailbox.
+		for _, candidate := range mailboxes {
+			if !candidate.IsShared && candidate.IsDefault && canSendWithRole(candidate.AccessRole) {
+				mb = candidate
+				break
+			}
+		}
+		if mb == nil {
+			for _, candidate := range mailboxes {
+				if canSendWithRole(candidate.AccessRole) {
+					mb = candidate
+					break
+				}
+			}
+		}
 	}
 	if mb == nil {
-		return nil, nil, errors.New("no accessible mailbox found")
+		return nil, nil, errors.New("no sendable mailbox found — create your personal mailbox first")
 	}
 
 	if !req.SaveAsDraft && len(req.To) == 0 {
@@ -232,28 +624,7 @@ func (s *Service) ComposeOrSend(ctx context.Context, user *auth.User, req Compos
 	sanitized, hasRemote := SanitizeEmailHTML(htmlBody, false)
 	snippet := MakeSnippet(textBody, htmlBody, 140)
 
-	var thread *Thread
-	var refs []string
-	inReplyTo := strings.TrimSpace(req.InReplyTo)
-	if req.ThreadID != "" {
-		detail, err := s.store.GetThread(ctx, req.ThreadID)
-		if err != nil {
-			return nil, nil, err
-		}
-		ok, err := s.store.UserHasMailboxAccess(ctx, user.ID, detail.Thread.MailboxID)
-		if err != nil || !ok {
-			return nil, nil, ErrForbidden
-		}
-		thread = detail.Thread
-		for _, m := range detail.Messages {
-			if m.RFCMessageID != "" {
-				refs = append(refs, m.RFCMessageID)
-				if inReplyTo == "" {
-					inReplyTo = m.RFCMessageID
-				}
-			}
-		}
-	} else {
+	if thread == nil {
 		folder := "sent"
 		if req.SaveAsDraft {
 			folder = "drafts"
@@ -386,8 +757,8 @@ func (s *Service) UndoSend(ctx context.Context, user *auth.User, messageID strin
 	if err != nil {
 		return nil, err
 	}
-	ok, err := s.store.UserHasMailboxAccess(ctx, user.ID, msg.MailboxID)
-	if err != nil || !ok {
+	role, err := s.store.UserMailboxRole(ctx, user.ID, msg.MailboxID)
+	if err != nil || !canSendWithRole(role) {
 		return nil, ErrForbidden
 	}
 	if msg.DeliveryStatus != "pending_undo" && msg.DeliveryStatus != "scheduled" {
@@ -482,7 +853,8 @@ func (s *Service) dispatchOutbound(ctx context.Context, msg *Message) error {
 	return nil
 }
 
-// ProcessBackgroundTicks dispatches due pending_undo/scheduled outbound messages and wakes snoozed threads.
+// ProcessBackgroundTicks dispatches due pending_undo/scheduled outbound messages, wakes snoozed threads,
+// and runs a throttled periodic Telnyx inbox fallback sync so missed inbound webhooks self-heal.
 func (s *Service) ProcessBackgroundTicks(ctx context.Context) error {
 	now := time.Now().UTC()
 	due, err := s.store.ListDueOutboundMessages(ctx, now)
@@ -504,13 +876,81 @@ func (s *Service) ProcessBackgroundTicks(ctx context.Context) error {
 			s.notifyMailboxUsers(ctx, t.MailboxID, "Snoozed email returned", t.Subject, "/?thread="+t.ID)
 		}
 	}
+
+	shouldSync := false
+	s.syncMu.Lock()
+	if s.lastInboxSync.IsZero() || now.Sub(s.lastInboxSync) >= s.inboxSyncInterval {
+		s.lastInboxSync = now
+		shouldSync = true
+	}
+	s.syncMu.Unlock()
+	if shouldSync {
+		if _, sErr := s.SyncTelnyxInboxes(ctx); sErr != nil {
+			s.logger.Warn("telnyx periodic inbox sync failed", "err", sErr)
+		}
+	}
 	return nil
+}
+
+// SyncTelnyxInboxes polls GET /v2/email_inboxes/{telnyx_inbox_id}/messages for each configured mailbox
+// and ingests any missed inbound messages (deduplicated by telnyx_message_id and rfc_message_id).
+func (s *Service) SyncTelnyxInboxes(ctx context.Context) (int, error) {
+	mailboxes, err := s.store.ListAllMailboxes(ctx)
+	if err != nil {
+		return 0, err
+	}
+	totalRecovered := 0
+	for _, mb := range mailboxes {
+		if strings.TrimSpace(mb.TelnyxInboxID) == "" {
+			continue
+		}
+		items, err := s.transport.ListInboxMessages(ctx, mb.TelnyxInboxID, 25)
+		if err != nil {
+			s.logger.Warn("telnyx inbox sync failed for mailbox", "mailbox", mb.Address, "inbox_id", mb.TelnyxInboxID, "err", err)
+			continue
+		}
+		recovered := 0
+		for _, p := range items {
+			if strings.EqualFold(strings.TrimSpace(p.Direction), "outbound") {
+				continue
+			}
+			telnyxID := strings.TrimSpace(firstNonEmpty(p.ID, p.MessageID))
+			if telnyxID != "" {
+				if _, err := s.store.GetMessageByTelnyxID(ctx, telnyxID); err == nil {
+					continue
+				}
+			}
+			rfcID := strings.TrimSpace(firstNonEmpty(p.MessageIDHeader, p.Headers["Message-ID"], p.Headers["Message-Id"], p.MessageID, p.ID))
+			if rfcID != "" {
+				if _, err := s.store.GetMessageByRFCID(ctx, mb.ID, rfcID); err == nil {
+					continue
+				}
+			}
+			if len(p.To) == 0 {
+				p.To = TelnyxAddressList{{Email: mb.Address, Name: mb.DisplayName}}
+			}
+			var env TelnyxWebhookEnvelope
+			env.Data.EventType = "email.received"
+			env.Data.Payload = p
+			if err := s.ingestInboundTelnyx(ctx, &env); err != nil {
+				s.logger.Warn("telnyx inbox sync ingest failed", "mailbox", mb.Address, "telnyx_id", telnyxID, "err", err)
+				continue
+			}
+			recovered++
+		}
+		if recovered > 0 {
+			totalRecovered += recovered
+			s.logger.Info("telnyx inbox sync recovered missed inbound messages", "mailbox", mb.Address, "recovered", recovered)
+		}
+	}
+	return totalRecovered, nil
 }
 
 // ProcessTelnyxWebhook handles inbound email.received and outbound email.* delivery lifecycle events.
 func (s *Service) ProcessTelnyxWebhook(ctx context.Context, env *TelnyxWebhookEnvelope) error {
-	evType := strings.ToLower(strings.TrimSpace(env.Data.EventType))
+	evType := strings.ToLower(strings.TrimSpace(firstNonEmpty(env.Data.EventType, env.Data.CanonicalEventType)))
 	if evType == "" {
+		s.logger.Warn("telnyx webhook ignored: empty event_type", "event_id", env.Data.ID)
 		return nil
 	}
 	if evType == "email.received" {
@@ -519,6 +959,7 @@ func (s *Service) ProcessTelnyxWebhook(ctx context.Context, env *TelnyxWebhookEn
 	if strings.HasPrefix(evType, "email.") {
 		return s.applyDeliveryEvent(ctx, env)
 	}
+	s.logger.Warn("telnyx webhook unhandled event type", "event_type", evType, "event_id", env.Data.ID)
 	return nil
 }
 
@@ -587,10 +1028,11 @@ func (s *Service) ingestInboundTelnyx(ctx context.Context, env *TelnyxWebhookEnv
 		} else {
 			// Auto-create a shared catch-all inbox so inbound mail is never silently dropped.
 			mb, err := s.store.CreateMailbox(ctx, &Mailbox{
-				Address:     "inbox@" + s.emailDomain,
-				DisplayName: "Household Inbox",
-				IsShared:    true,
-				IsCatchAll:  true,
+				Address:          "inbox@" + s.emailDomain,
+				DisplayName:      "Household Inbox",
+				IsShared:         true,
+				SharedAccessMode: SharedAccessAllUsers,
+				IsCatchAll:       true,
 			})
 			if err != nil {
 				return err
@@ -795,7 +1237,6 @@ func (s *Service) publishMailboxEvent(ctx context.Context, mailboxID, evtType st
 	}
 	userIDs, err := s.store.ListMailboxUserIDs(ctx, mailboxID)
 	if err != nil || len(userIDs) == 0 {
-		s.broker.Broadcast(sse.Event{Type: evtType, Data: data})
 		return
 	}
 	for _, uid := range userIDs {

@@ -118,6 +118,7 @@ func main() {
 		EmailDomain:    emailDomain,
 		TelnyxDomainID: telnyxDomainID,
 		Store:          mailStore,
+		AuthStore:      authStore,
 		Transport:      telnyxClient,
 		MediaStore:     mediaStore,
 		Broker:         broker,

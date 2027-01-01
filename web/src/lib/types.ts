@@ -11,17 +11,57 @@ export interface Address {
   name?: string;
 }
 
+export type SharedAccessMode = 'all_users' | 'selected_users';
+export type MailboxAccessRole = 'owner' | 'manage' | 'send' | 'read';
+
+export interface MailboxMember {
+  mailbox_id?: string;
+  user_id: string;
+  email?: string;
+  display_name?: string;
+  role: 'read' | 'send' | 'manage';
+  created_at?: string;
+}
+
+export interface DirectoryUser {
+  id: string;
+  email: string;
+  display_name: string;
+  role: 'admin' | 'member';
+  active: boolean;
+}
+
 export interface Mailbox {
   id: string;
   address: string;
   display_name: string;
   owner_user_id?: string;
+  owner_email?: string;
+  owner_name?: string;
+  assigned_email?: string;
   is_shared: boolean;
+  shared_access_mode?: SharedAccessMode;
   is_catch_all: boolean;
   is_default: boolean;
   signature: string;
   telnyx_inbox_id?: string;
+  access_role?: MailboxAccessRole;
+  members?: MailboxMember[];
   unread_count?: number;
+}
+
+export interface AliasCheckResponse {
+  alias: string;
+  address: string;
+  valid: boolean;
+  available: boolean;
+  reason?: string;
+}
+
+export interface AdminMailboxesResponse {
+  mailboxes: Mailbox[];
+  users: DirectoryUser[];
+  email_domain: string;
 }
 
 export interface Label {
@@ -139,6 +179,8 @@ export interface BootstrapResponse {
   email_domain: string;
   transport: string;
   ai_enabled: boolean;
+  needs_onboarding?: boolean;
+  suggested_alias?: string;
   mailboxes: Mailbox[];
   labels: Label[];
   counts: FolderCounts;
