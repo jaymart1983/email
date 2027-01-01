@@ -231,6 +231,17 @@ func (s *PostgresStore) CreateMailbox(ctx context.Context, m *Mailbox) (*Mailbox
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	if out.IsCatchAll {
+		_, _ = s.pool.Exec(ctx, `
+			INSERT INTO core.mail_settings (id, catch_all_enabled, catch_all_mailbox_id, catch_all_address, updated_at)
+			VALUES (1, TRUE, $1::uuid, $2, now())
+			ON CONFLICT (id) DO UPDATE SET
+				catch_all_enabled = TRUE,
+				catch_all_mailbox_id = EXCLUDED.catch_all_mailbox_id,
+				catch_all_address = EXCLUDED.catch_all_address,
+				updated_at = now()
+		`, out.ID, out.Address)
+	}
 	return &out, nil
 }
 
@@ -286,6 +297,17 @@ func (s *PostgresStore) UpdateMailbox(ctx context.Context, m *Mailbox) (*Mailbox
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
+	}
+	if out.IsCatchAll {
+		_, _ = s.pool.Exec(ctx, `
+			INSERT INTO core.mail_settings (id, catch_all_enabled, catch_all_mailbox_id, catch_all_address, updated_at)
+			VALUES (1, TRUE, $1::uuid, $2, now())
+			ON CONFLICT (id) DO UPDATE SET
+				catch_all_enabled = TRUE,
+				catch_all_mailbox_id = EXCLUDED.catch_all_mailbox_id,
+				catch_all_address = EXCLUDED.catch_all_address,
+				updated_at = now()
+		`, out.ID, out.Address)
 	}
 	if out.IsShared {
 		out.Members, _ = s.ListMailboxMembers(ctx, out.ID)
@@ -473,6 +495,64 @@ func (s *PostgresStore) ListMailboxUserIDs(ctx context.Context, mailboxID string
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+func (s *PostgresStore) GetCatchAllSettings(ctx context.Context) (*CatchAllSettings, error) {
+	var out CatchAllSettings
+	err := s.pool.QueryRow(ctx, `
+		SELECT catch_all_enabled, coalesce(catch_all_mailbox_id::text, ''), catch_all_address, updated_at
+		FROM core.mail_settings
+		WHERE id = 1
+	`).Scan(&out.Enabled, &out.MailboxID, &out.Address, &out.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return &CatchAllSettings{Enabled: true}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) SaveCatchAllSettings(ctx context.Context, cfg *CatchAllSettings) (*CatchAllSettings, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	mbID := strings.TrimSpace(cfg.MailboxID)
+	addr := strings.ToLower(strings.TrimSpace(cfg.Address))
+	if !cfg.Enabled {
+		mbID = ""
+	}
+
+	var out CatchAllSettings
+	err = tx.QueryRow(ctx, `
+		INSERT INTO core.mail_settings (id, catch_all_enabled, catch_all_mailbox_id, catch_all_address, updated_at)
+		VALUES (1, $1, NULLIF($2, '')::uuid, $3, now())
+		ON CONFLICT (id) DO UPDATE SET
+			catch_all_enabled = EXCLUDED.catch_all_enabled,
+			catch_all_mailbox_id = EXCLUDED.catch_all_mailbox_id,
+			catch_all_address = EXCLUDED.catch_all_address,
+			updated_at = now()
+		RETURNING catch_all_enabled, coalesce(catch_all_mailbox_id::text, ''), catch_all_address, updated_at
+	`, cfg.Enabled, mbID, addr).Scan(&out.Enabled, &out.MailboxID, &out.Address, &out.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := tx.Exec(ctx, `UPDATE core.mailboxes SET is_catch_all = FALSE WHERE is_catch_all = TRUE`); err != nil {
+		return nil, err
+	}
+	if out.Enabled && out.MailboxID != "" {
+		if _, err := tx.Exec(ctx, `UPDATE core.mailboxes SET is_catch_all = TRUE, updated_at = now() WHERE id = $1::uuid`, out.MailboxID); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 func (s *PostgresStore) ListLabels(ctx context.Context, userID string) ([]*Label, error) {

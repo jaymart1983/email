@@ -119,6 +119,193 @@ func (s *Service) EmailDomain() string {
 	return s.emailDomain
 }
 
+// DefaultCatchAllAddress returns the default catch-all address (catch-all@<domain>).
+func (s *Service) DefaultCatchAllAddress() string {
+	return "catch-all@" + s.emailDomain
+}
+
+// GetCatchAllSettings resolves the active catch-all routing configuration and effective destination address.
+func (s *Service) GetCatchAllSettings(ctx context.Context) (*CatchAllSettings, error) {
+	cfg, err := s.store.GetCatchAllSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if cfg == nil {
+		cfg = &CatchAllSettings{Enabled: true}
+	}
+	if !cfg.Enabled {
+		cfg.EffectiveAddress = ""
+		return cfg, nil
+	}
+	if cfg.MailboxID != "" {
+		if mb, err := s.store.GetMailbox(ctx, cfg.MailboxID); err == nil {
+			cfg.Address = mb.Address
+			cfg.EffectiveAddress = mb.Address
+			return cfg, nil
+		}
+		cfg.MailboxID = ""
+	}
+	if strings.TrimSpace(cfg.Address) != "" {
+		if mb, err := s.store.GetMailboxByAddress(ctx, cfg.Address); err == nil {
+			cfg.MailboxID = mb.ID
+			cfg.Address = mb.Address
+		}
+		cfg.EffectiveAddress = strings.ToLower(strings.TrimSpace(cfg.Address))
+		return cfg, nil
+	}
+	if ca, err := s.store.GetCatchAllMailbox(ctx); err == nil {
+		cfg.MailboxID = ca.ID
+		cfg.Address = ca.Address
+		cfg.EffectiveAddress = ca.Address
+		return cfg, nil
+	}
+	cfg.EffectiveAddress = s.DefaultCatchAllAddress()
+	return cfg, nil
+}
+
+// UpdateCatchAllSettings lets an admin toggle catch-all routing and choose either an existing mailbox
+// (shared or personal) or a custom/default domain alias (default catch-all@<domain>).
+func (s *Service) UpdateCatchAllSettings(ctx context.Context, user *auth.User, enabled bool, mailboxID, customAddress string) (*CatchAllSettings, error) {
+	if user == nil || user.Role != "admin" {
+		return nil, ErrForbidden
+	}
+	s.registerUserInMemoryStore(user)
+
+	if !enabled {
+		saved, err := s.store.SaveCatchAllSettings(ctx, &CatchAllSettings{
+			Enabled:   false,
+			MailboxID: "",
+			Address:   "",
+		})
+		if err != nil {
+			return nil, err
+		}
+		saved.EffectiveAddress = ""
+		return saved, nil
+	}
+
+	mbID := strings.TrimSpace(mailboxID)
+	rawAddr := strings.TrimSpace(customAddress)
+
+	var target *Mailbox
+	if mbID != "" {
+		mb, err := s.store.GetMailbox(ctx, mbID)
+		if err != nil {
+			return nil, err
+		}
+		target = mb
+	} else {
+		if rawAddr == "" {
+			rawAddr = s.DefaultCatchAllAddress()
+		}
+		chk := s.CheckAliasAvailability(ctx, rawAddr)
+		if !chk.Valid {
+			return nil, errors.New(chk.Reason)
+		}
+		if existing, err := s.store.GetMailboxByAddress(ctx, chk.Address); err == nil {
+			target = existing
+		} else {
+			display := "Catch-All"
+			if chk.Alias != "catch-all" {
+				display = chk.Alias
+			}
+			created, err := s.store.CreateMailbox(ctx, &Mailbox{
+				Address:          chk.Address,
+				DisplayName:      display,
+				IsShared:         true,
+				SharedAccessMode: SharedAccessAllUsers,
+				IsCatchAll:       true,
+			})
+			if err != nil {
+				return nil, err
+			}
+			if inboxID, iErr := s.transport.CreateInbox(ctx, chk.Alias, s.telnyxDomainID); iErr == nil && inboxID != "" {
+				created.TelnyxInboxID = inboxID
+				if updated, uErr := s.store.UpdateMailbox(ctx, created); uErr == nil {
+					created = updated
+				}
+			}
+			target = created
+		}
+	}
+
+	saved, err := s.store.SaveCatchAllSettings(ctx, &CatchAllSettings{
+		Enabled:   true,
+		MailboxID: target.ID,
+		Address:   target.Address,
+	})
+	if err != nil {
+		return nil, err
+	}
+	saved.EffectiveAddress = target.Address
+	return saved, nil
+}
+
+func (s *Service) resolveCatchAllTarget(ctx context.Context) (*Mailbox, bool, error) {
+	cfg, err := s.store.GetCatchAllSettings(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if cfg != nil && !cfg.Enabled {
+		return nil, false, nil
+	}
+	if cfg != nil && cfg.MailboxID != "" {
+		if mb, err := s.store.GetMailbox(ctx, cfg.MailboxID); err == nil {
+			return mb, true, nil
+		}
+	}
+	if cfg != nil && strings.TrimSpace(cfg.Address) != "" {
+		if mb, err := s.store.GetMailboxByAddress(ctx, cfg.Address); err == nil {
+			return mb, true, nil
+		}
+	}
+	if ca, err := s.store.GetCatchAllMailbox(ctx); err == nil {
+		return ca, true, nil
+	}
+	targetAddr := s.DefaultCatchAllAddress()
+	if cfg != nil && strings.TrimSpace(cfg.Address) != "" {
+		chk := s.CheckAliasAvailability(ctx, cfg.Address)
+		if chk.Valid && chk.Address != "" {
+			targetAddr = chk.Address
+		}
+	}
+	if existing, err := s.store.GetMailboxByAddress(ctx, targetAddr); err == nil {
+		_, _ = s.store.SaveCatchAllSettings(ctx, &CatchAllSettings{
+			Enabled:   true,
+			MailboxID: existing.ID,
+			Address:   existing.Address,
+		})
+		return existing, true, nil
+	}
+	local := strings.SplitN(targetAddr, "@", 2)[0]
+	display := "Catch-All"
+	if local != "catch-all" && local != "" {
+		display = local
+	}
+	created, err := s.store.CreateMailbox(ctx, &Mailbox{
+		Address:          targetAddr,
+		DisplayName:      display,
+		IsShared:         true,
+		SharedAccessMode: SharedAccessAllUsers,
+		IsCatchAll:       true,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if inboxID, iErr := s.transport.CreateInbox(ctx, local, s.telnyxDomainID); iErr == nil && inboxID != "" {
+		created.TelnyxInboxID = inboxID
+		if updated, uErr := s.store.UpdateMailbox(ctx, created); uErr == nil {
+			created = updated
+		}
+	}
+	_, _ = s.store.SaveCatchAllSettings(ctx, &CatchAllSettings{
+		Enabled:   true,
+		MailboxID: created.ID,
+		Address:   created.Address,
+	})
+	return created, true, nil
+}
+
 // SyncUserMailboxes binds any admin pre-assigned mailboxes matching user.Email and lists all mailboxes
 // the user is authorized to access. It NEVER auto-creates a personal mailbox; instead it reports
 // needsOnboarding=true and a unique suggestedAlias when the user has no personal mailbox yet.
@@ -1040,22 +1227,19 @@ func (s *Service) ingestInbound(ctx context.Context, env *TelnyxWebhookEnvelope,
 		}
 	}
 	if len(targetMailboxes) == 0 {
-		if ca, err := s.store.GetCatchAllMailbox(ctx); err == nil {
-			targetMailboxes = append(targetMailboxes, ca)
-		} else {
-			// Auto-create a shared catch-all inbox so inbound mail is never silently dropped.
-			mb, err := s.store.CreateMailbox(ctx, &Mailbox{
-				Address:          "inbox@" + s.emailDomain,
-				DisplayName:      "Household Inbox",
-				IsShared:         true,
-				SharedAccessMode: SharedAccessAllUsers,
-				IsCatchAll:       true,
-			})
-			if err != nil {
-				return err
-			}
-			targetMailboxes = append(targetMailboxes, mb)
+		ca, enabled, err := s.resolveCatchAllTarget(ctx)
+		if err != nil {
+			return err
 		}
+		if !enabled || ca == nil {
+			s.logger.Info("inbound email skipped: unmatched recipient and catch-all disabled",
+				"from", fromEmail,
+				"envelope_targets", extraTargetAddrs,
+				"subject", p.Subject,
+			)
+			return nil
+		}
+		targetMailboxes = append(targetMailboxes, ca)
 	}
 
 	textBody := strings.TrimSpace(p.TextBody)

@@ -41,6 +41,15 @@ type DirectoryUser struct {
 	Active      bool   `json:"active"`
 }
 
+// CatchAllSettings controls how inbound mail for unmatched domain addresses is routed.
+type CatchAllSettings struct {
+	Enabled          bool      `json:"enabled"`
+	MailboxID        string    `json:"mailbox_id,omitempty"`
+	Address          string    `json:"address"`
+	EffectiveAddress string    `json:"effective_address"`
+	UpdatedAt        time.Time `json:"updated_at,omitempty"`
+}
+
 // Mailbox represents a personal or shared household email address.
 type Mailbox struct {
 	ID               string          `json:"id"`

@@ -36,6 +36,8 @@ type Store interface {
 	SetMailboxMembers(ctx context.Context, mailboxID string, members []MailboxMember) error
 	ListDirectoryUsers(ctx context.Context) ([]DirectoryUser, error)
 	ListMailboxUserIDs(ctx context.Context, mailboxID string) ([]string, error)
+	GetCatchAllSettings(ctx context.Context) (*CatchAllSettings, error)
+	SaveCatchAllSettings(ctx context.Context, cfg *CatchAllSettings) (*CatchAllSettings, error)
 
 	// Labels
 	ListLabels(ctx context.Context, userID string) ([]*Label, error)
@@ -113,16 +115,17 @@ func canSendWithRole(role string) bool {
 
 // MemoryStore implements Store in memory for local dev and race-tested unit tests.
 type MemoryStore struct {
-	mu             sync.RWMutex
-	mailboxes      map[string]*Mailbox
-	members        map[string]map[string]MailboxMember // mailboxID -> userID -> member
-	directoryUsers map[string]DirectoryUser            // userID -> user
-	labels         map[string]*Label
-	threads        map[string]*Thread
-	threadLabels   map[string]map[string]bool
-	messages       map[string]*Message
-	rules          map[string]*FilterRule
-	contacts       map[string]*Contact
+	mu               sync.RWMutex
+	mailboxes        map[string]*Mailbox
+	members          map[string]map[string]MailboxMember // mailboxID -> userID -> member
+	directoryUsers   map[string]DirectoryUser            // userID -> user
+	catchAllSettings *CatchAllSettings
+	labels           map[string]*Label
+	threads          map[string]*Thread
+	threadLabels     map[string]map[string]bool
+	messages         map[string]*Message
+	rules            map[string]*FilterRule
+	contacts         map[string]*Contact
 }
 
 // NewMemoryStore creates an empty in-memory Store.
@@ -321,6 +324,12 @@ func (s *MemoryStore) CreateMailbox(_ context.Context, m *Mailbox) (*Mailbox, er
 		for _, ex := range s.mailboxes {
 			ex.IsCatchAll = false
 		}
+		s.catchAllSettings = &CatchAllSettings{
+			Enabled:   true,
+			MailboxID: cp.ID,
+			Address:   cp.Address,
+			UpdatedAt: now,
+		}
 	}
 	if cp.IsDefault && cp.OwnerUserID != "" {
 		for _, ex := range s.mailboxes {
@@ -344,6 +353,12 @@ func (s *MemoryStore) UpdateMailbox(_ context.Context, m *Mailbox) (*Mailbox, er
 	if m.IsCatchAll {
 		for _, other := range s.mailboxes {
 			other.IsCatchAll = false
+		}
+		s.catchAllSettings = &CatchAllSettings{
+			Enabled:   true,
+			MailboxID: m.ID,
+			Address:   ex.Address,
+			UpdatedAt: time.Now().UTC(),
 		}
 	}
 	ownerID := m.OwnerUserID
@@ -388,7 +403,52 @@ func (s *MemoryStore) DeleteMailbox(_ context.Context, id string) error {
 	}
 	delete(s.mailboxes, id)
 	delete(s.members, id)
+	if s.catchAllSettings != nil && s.catchAllSettings.MailboxID == id {
+		s.catchAllSettings.MailboxID = ""
+	}
 	return nil
+}
+
+func (s *MemoryStore) GetCatchAllSettings(_ context.Context) (*CatchAllSettings, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.catchAllSettings != nil {
+		cp := *s.catchAllSettings
+		return &cp, nil
+	}
+	// Default: enabled; inherit any pre-existing is_catch_all mailbox if present.
+	for _, m := range s.mailboxes {
+		if m.IsCatchAll {
+			return &CatchAllSettings{
+				Enabled:   true,
+				MailboxID: m.ID,
+				Address:   m.Address,
+				UpdatedAt: m.UpdatedAt,
+			}, nil
+		}
+	}
+	return &CatchAllSettings{Enabled: true}, nil
+}
+
+func (s *MemoryStore) SaveCatchAllSettings(_ context.Context, cfg *CatchAllSettings) (*CatchAllSettings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	next := &CatchAllSettings{
+		Enabled:   cfg.Enabled,
+		MailboxID: strings.TrimSpace(cfg.MailboxID),
+		Address:   strings.ToLower(strings.TrimSpace(cfg.Address)),
+		UpdatedAt: now,
+	}
+	if !next.Enabled {
+		next.MailboxID = ""
+	}
+	for _, m := range s.mailboxes {
+		m.IsCatchAll = next.Enabled && next.MailboxID != "" && m.ID == next.MailboxID
+	}
+	s.catchAllSettings = next
+	cp := *next
+	return &cp, nil
 }
 
 func (s *MemoryStore) BindPreassignedMailboxes(_ context.Context, userID, email string) (int, error) {
