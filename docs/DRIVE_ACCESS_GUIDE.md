@@ -6,7 +6,8 @@
 - **Active Deployment Target:** Unraid (Compose + dedicated `cloudflared` sidecar, zero host ports) — also portable to Cloudflare Containers, Cloud Run / ECS, or local Docker/Podman
 - **Production UI & PWA:** `https://email.<domain>`
 - **MCP Endpoint:** `https://email.<domain>/mcp`
-- **Telnyx Inbound & Delivery Webhook:** `https://email.<domain>/webhooks/comms/email`
+- **Cloudflare Inbound Email Webhook:** `https://email.<domain>/webhooks/comms/cloudflare` (HMAC-SHA256 signed by `workers/cf-email-inbound`)
+- **Telnyx Delivery Lifecycle Webhook:** `https://email.<domain>/webhooks/comms/email`
 - **Health Check:** `https://email.<domain>/healthz`
 - **Local Dev (Docker/Podman):** `http://127.0.0.1:8080` (`./ops/local-up.sh` or `./ops/local-up.ps1`)
 
@@ -46,6 +47,8 @@
 - `EMAIL_DB_PASSWORD` / `EMAIL_DB_APP_PASSWORD`
 - `EMAIL_CLOUDFLARE_TUNNEL_TOKEN`
 - `EMAIL_TELNYX_API_KEY` / `EMAIL_TELNYX_PUBLIC_KEY` / `EMAIL_TELNYX_DOMAIN_ID`
+- `CLOUDFLARE_EMAIL_WEBHOOK_SECRET` *(shared HMAC-SHA256 secret with `workers/cf-email-inbound`)*
+- `AUTH_POLICY_HUB_URL` / `AUTH_POLICY_TOKEN` / `EMAIL_AUTH_GOOGLE_ENABLED`
 - `EMAIL_GEMINI_API_KEY` / `EMAIL_GEMINI_MODEL`
 - `EMAIL_VAPID_PUBLIC_KEY` / `EMAIL_VAPID_PRIVATE_KEY` / `EMAIL_VAPID_SUBJECT`
 

@@ -581,6 +581,60 @@ func (s *Service) RegisterHTTPRoutes(mux *http.ServeMux, authSvc *auth.Service, 
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 
+	// Cloudflare Email Routing inbound webhook (CSRF-exempt prefix /webhooks/comms/).
+	mux.HandleFunc("POST /webhooks/comms/cloudflare", func(w http.ResponseWriter, r *http.Request) {
+		if strings.TrimSpace(s.cloudflareWebhookSecret) == "" {
+			s.logger.Warn("cloudflare email webhook rejected: secret not configured", "remote_addr", r.RemoteAddr)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "cloudflare inbound webhook secret not configured"})
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+		if err != nil {
+			s.logger.Warn("cloudflare email webhook read error", "remote_addr", r.RemoteAddr, "err", err)
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "read error"})
+			return
+		}
+		hasSig := strings.TrimSpace(r.Header.Get("X-CF-Email-Signature")) != ""
+		tsHeader := strings.TrimSpace(r.Header.Get("X-CF-Email-Timestamp"))
+		if !VerifyCloudflareEmailSignature(r, raw, s.cloudflareWebhookSecret, time.Now().UTC()) {
+			s.logger.Warn("cloudflare email webhook rejected: invalid signature",
+				"remote_addr", r.RemoteAddr,
+				"bytes", len(raw),
+				"has_sig", hasSig,
+				"timestamp", tsHeader,
+			)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
+			return
+		}
+		var payload CloudflareInboundPayload
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			s.logger.Warn("cloudflare email webhook rejected: invalid json",
+				"remote_addr", r.RemoteAddr,
+				"bytes", len(raw),
+				"err", err,
+			)
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		s.logger.Info("cloudflare email webhook received",
+			"envelope_from", payload.EnvelopeFrom,
+			"envelope_to", payload.EnvelopeTo,
+			"message_id", payload.MessageID,
+			"attachments", len(payload.Attachments),
+			"bytes", len(raw),
+		)
+		if err := s.ProcessCloudflareInbound(r.Context(), &payload); err != nil {
+			s.logger.Error("cloudflare email webhook processing failed",
+				"envelope_to", payload.EnvelopeTo,
+				"message_id", payload.MessageID,
+				"err", err,
+			)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "processing error"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+
 	// Localhost dev-only inbound email simulator (strictly gated on AUTH_DEV_LOGIN=1).
 	if allowDevSim {
 		mux.Handle("POST /api/mail/dev/simulate-inbound", req(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

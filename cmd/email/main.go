@@ -96,6 +96,10 @@ func main() {
 	}
 	telnyxDomainID := strings.TrimSpace(os.Getenv("TELNYX_DOMAIN_ID"))
 	telnyxClient := domain.NewTelnyxClient(cfg.TelnyxAPIKey, cfg.TelnyxPublicKey, telnyxDomainID)
+	cfWebhookSecret := strings.TrimSpace(os.Getenv("CLOUDFLARE_EMAIL_WEBHOOK_SECRET"))
+	if cfWebhookSecret == "" {
+		cfWebhookSecret = strings.TrimSpace(os.Getenv("EMAIL_CLOUDFLARE_WEBHOOK_SECRET"))
+	}
 
 	// Wire transactional EmailSender via Telnyx so Email OTP and Admin Invite Links work automatically when configured.
 	if cfg.TelnyxAPIKey != "" && emailDomain != "" {
@@ -115,16 +119,17 @@ func main() {
 	}
 
 	mailSvc := domain.NewService(domain.Options{
-		EmailDomain:    emailDomain,
-		TelnyxDomainID: telnyxDomainID,
-		Store:          mailStore,
-		AuthStore:      authStore,
-		Transport:      telnyxClient,
-		MediaStore:     mediaStore,
-		Broker:         broker,
-		NotifySvc:      notifySvc,
-		AI:             domain.NewAIHelper(cfg.GeminiAPIKey, cfg.GeminiModel),
-		Logger:         logger,
+		EmailDomain:             emailDomain,
+		TelnyxDomainID:          telnyxDomainID,
+		CloudflareWebhookSecret: cfWebhookSecret,
+		Store:                   mailStore,
+		AuthStore:               authStore,
+		Transport:               telnyxClient,
+		MediaStore:              mediaStore,
+		Broker:                  broker,
+		NotifySvc:               notifySvc,
+		AI:                      domain.NewAIHelper(cfg.GeminiAPIKey, cfg.GeminiModel),
+		Logger:                  logger,
 	})
 
 	// Register custom email HTTP routes, Telnyx webhook (/webhooks/comms/email), and MCP tools.

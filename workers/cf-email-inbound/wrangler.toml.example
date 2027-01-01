@@ -1,0 +1,12 @@
+# Copy to wrangler.toml (gitignored) and replace with your own public webhook origin.
+# NEVER commit wrangler.toml or real secrets into Git!
+#
+# Set the shared HMAC secret with:
+#   npx wrangler secret put CLOUDFLARE_EMAIL_WEBHOOK_SECRET
+
+name = "email-inbound-worker"
+main = "src/index.ts"
+compatibility_date = "2025-05-01"
+
+[vars]
+EMAIL_WEBHOOK_URL = "https://email.example.com/webhooks/comms/cloudflare"
