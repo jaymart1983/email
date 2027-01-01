@@ -71,10 +71,7 @@ func main() {
 	broker := sse.NewBroker()
 	broker.RegisterRoutes(mux, authSvc)
 
-	var aiProvider aithread.Provider = &aithread.EchoProvider{}
-	if cfg.GeminiAPIKey != "" {
-		aiProvider = aithread.NewGeminiProvider(cfg.GeminiAPIKey, cfg.GeminiModel)
-	}
+	aiProvider := aithread.NewDefaultProvider(cfg)
 	aiSvc := aithread.NewService(aiProvider, broker, "You are the AI email assistant for "+cfg.AppName+". Help users summarize threads, draft polite and concise replies, and organize their inbox.")
 	aiSvc.RegisterRoutes(mux, authSvc)
 

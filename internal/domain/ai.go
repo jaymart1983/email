@@ -1,33 +1,59 @@
 package domain
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
+
+	"github.com/jaymart1983/homelab-ops/platform/pkg/ai"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
 )
 
-// AIHelper provides thread summarization and smart draft replies using Gemini (with a deterministic fallback).
+// AIHelper provides thread summarization and smart draft replies using pkg/ai
+// (supporting AI_PROVIDER=agy with strict multi-user scoping and automatic Gemini fallback,
+// plus a deterministic local fallback when no AI provider is configured).
 type AIHelper struct {
 	APIKey     string
 	Model      string
+	AppSlug    string
+	AIConfig   *ai.Config
 	HTTPClient *http.Client
 }
 
 // NewAIHelper constructs an AIHelper from config.
 func NewAIHelper(apiKey, model string) *AIHelper {
 	if strings.TrimSpace(model) == "" {
-		model = "gemini-2.5-flash"
+		model = ai.DefaultGeminiModel
+	}
+	appSlug := strings.ToLower(strings.TrimSpace(os.Getenv("APP_SLUG")))
+	if appSlug == "" {
+		appSlug = "email"
 	}
 	return &AIHelper{
 		APIKey:     strings.TrimSpace(apiKey),
 		Model:      strings.TrimSpace(model),
-		HTTPClient: &http.Client{Timeout: 30 * time.Second},
+		AppSlug:    appSlug,
+		HTTPClient: &http.Client{Timeout: 60 * time.Second},
 	}
+}
+
+// IsConfigured reports whether AI is available via AI_PROVIDER=agy bridge or GEMINI_API_KEY.
+func (a *AIHelper) IsConfigured() bool {
+	if a == nil {
+		return false
+	}
+	if a.AIConfig != nil {
+		cfg := *a.AIConfig
+		if a.APIKey != "" && cfg.GeminiAPIKey == "" {
+			cfg.GeminiAPIKey = a.APIKey
+		}
+		return cfg.IsConfigured()
+	}
+	return ai.IsConfigured(a.APIKey)
 }
 
 // ThreadSummary is returned by SummarizeThread.
@@ -43,7 +69,7 @@ func (a *AIHelper) SummarizeThread(ctx context.Context, detail *ThreadDetail) (*
 		return nil, fmt.Errorf("thread is empty")
 	}
 	transcript := buildThreadTranscript(detail, 12000)
-	if a.APIKey == "" {
+	if !a.IsConfigured() {
 		return fallbackSummary(detail), nil
 	}
 
@@ -55,7 +81,8 @@ Subject: %s
 Messages:
 %s`, detail.Thread.Subject, transcript)
 
-	raw, err := a.callGemini(ctx, prompt, true)
+	userID := resolveMailUserID(ctx, detail, "")
+	raw, provider, err := a.callAI(ctx, prompt, true, userID, detail.Thread.ID)
 	if err != nil {
 		fb := fallbackSummary(detail)
 		fb.Provider = "fallback"
@@ -69,13 +96,13 @@ Messages:
 	if err := json.Unmarshal([]byte(clean), &parsed); err != nil || strings.TrimSpace(parsed.Summary) == "" {
 		return &ThreadSummary{
 			Summary:  strings.TrimSpace(raw),
-			Provider: a.Model,
+			Provider: provider,
 		}, nil
 	}
 	return &ThreadSummary{
 		Summary:     strings.TrimSpace(parsed.Summary),
 		ActionItems: parsed.ActionItems,
-		Provider:    a.Model,
+		Provider:    provider,
 	}, nil
 }
 
@@ -88,7 +115,7 @@ func (a *AIHelper) DraftReply(ctx context.Context, detail *ThreadDetail, userEma
 		tone = "concise and friendly"
 	}
 	transcript := buildThreadTranscript(detail, 12000)
-	if a.APIKey == "" {
+	if !a.IsConfigured() {
 		return fallbackDraft(detail, instruction), "fallback", nil
 	}
 
@@ -102,15 +129,30 @@ Subject: %s
 Thread:
 %s`, userEmail, tone, strings.TrimSpace(instruction), detail.Thread.Subject, transcript)
 
-	text, err := a.callGemini(ctx, prompt, false)
+	userID := resolveMailUserID(ctx, detail, userEmail)
+	text, provider, err := a.callAI(ctx, prompt, false, userID, detail.Thread.ID)
 	if err != nil {
 		return fallbackDraft(detail, instruction), "fallback", nil
 	}
-	return strings.TrimSpace(text), a.Model, nil
+	return strings.TrimSpace(text), provider, nil
 }
 
-func (a *AIHelper) callGemini(ctx context.Context, prompt string, jsonMode bool) (string, error) {
-	endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", a.Model, a.APIKey)
+func resolveMailUserID(ctx context.Context, detail *ThreadDetail, fallbackEmail string) string {
+	if u, ok := auth.UserFromContext(ctx); ok && u != nil && strings.TrimSpace(u.ID) != "" {
+		return strings.TrimSpace(u.ID)
+	}
+	if detail != nil && detail.Thread != nil {
+		if addr := strings.TrimSpace(detail.Thread.MailboxAddress); addr != "" {
+			return addr
+		}
+		if mbID := strings.TrimSpace(detail.Thread.MailboxID); mbID != "" {
+			return mbID
+		}
+	}
+	return strings.TrimSpace(fallbackEmail)
+}
+
+func (a *AIHelper) callAI(ctx context.Context, prompt string, jsonMode bool, userID, threadID string) (string, string, error) {
 	genCfg := map[string]any{"temperature": 0.3}
 	if jsonMode {
 		genCfg["responseMimeType"] = "application/json"
@@ -121,37 +163,38 @@ func (a *AIHelper) callGemini(ctx context.Context, prompt string, jsonMode bool)
 		},
 		"generationConfig": genCfg,
 	}
-	raw, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+	rawPayload, err := json.Marshal(payload)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := a.HTTPClient.Do(req)
+
+	var aiCfg ai.Config
+	if a.AIConfig != nil {
+		aiCfg = *a.AIConfig
+	}
+	raw, err := ai.DoGeminiGenerateContent(ctx, ai.GeminiCallOptions{
+		Config:       aiCfg,
+		AppSlug:      a.AppSlug,
+		UserID:       userID,
+		ThreadID:     threadID,
+		GeminiAPIKey: a.APIKey,
+		HTTPClient:   a.HTTPClient,
+	}, a.Model, rawPayload)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("gemini http %d", resp.StatusCode)
+	text, err := ai.ExtractGeminiText(raw.Body)
+	if err != nil {
+		return "", "", err
 	}
-	var out struct {
-		Candidates []struct {
-			Content struct {
-				Parts []struct {
-					Text string `json:"text"`
-				} `json:"parts"`
-			} `json:"content"`
-		} `json:"candidates"`
+	if strings.TrimSpace(text) == "" {
+		return "", "", fmt.Errorf("empty ai response")
 	}
-	if err := json.Unmarshal(body, &out); err != nil {
-		return "", err
+	providerLabel := a.Model
+	if raw.Provider == ai.ProviderAgy {
+		providerLabel = ai.ProviderAgy
 	}
-	if len(out.Candidates) == 0 || len(out.Candidates[0].Content.Parts) == 0 {
-		return "", fmt.Errorf("empty gemini response")
-	}
-	return out.Candidates[0].Content.Parts[0].Text, nil
+	return text, providerLabel, nil
 }
 
 func buildThreadTranscript(detail *ThreadDetail, maxChars int) string {

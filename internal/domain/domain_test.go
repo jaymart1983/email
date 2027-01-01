@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jaymart1983/homelab-ops/platform/pkg/ai"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/config"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/mcp"
@@ -1564,5 +1565,107 @@ func TestAdminCatchAllRoutingDefaultCustomAndDisabled(t *testing.T) {
 	aliceDirect, _ := svc.store.ListThreads(ctx, ThreadListFilter{UserID: alice.ID, MailboxID: aliceMB.ID, Folder: "inbox"})
 	if len(aliceDirect) != 2 {
 		t.Fatalf("expected direct matched email in alice@example.test (total 2 threads), got %d", len(aliceDirect))
+	}
+}
+
+func TestAIHelperRoutesViaAgyBridgeWithUserScopingAndFallback(t *testing.T) {
+	var seenAuth, seenApp, seenUser, seenThread string
+	bridgeStatus := http.StatusOK
+	bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		seenApp = r.Header.Get("X-MWAP-App")
+		seenUser = r.Header.Get("X-MWAP-User-ID")
+		seenThread = r.Header.Get("X-MWAP-Thread-ID")
+		if bridgeStatus >= 400 {
+			http.Error(w, "bridge unavailable", bridgeStatus)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []map[string]any{
+				{
+					"content": map[string]any{
+						"parts": []map[string]string{
+							{"text": `{"summary":"Bridge summarized the thread.","action_items":["Reply tomorrow"]}`},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer bridgeSrv.Close()
+
+	var geminiHits int
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		geminiHits++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []map[string]any{
+				{
+					"content": map[string]any{
+						"parts": []map[string]string{
+							{"text": "Sounds great, see you Tuesday!"},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer geminiSrv.Close()
+
+	helper := NewAIHelper("", "gemini-2.5-flash")
+	helper.AppSlug = "email"
+	helper.AIConfig = &ai.Config{
+		Provider:      ai.ProviderAgy,
+		BridgeURL:     bridgeSrv.URL,
+		BridgeToken:   "bridge-secret-tok",
+		GeminiBaseURL: geminiSrv.URL,
+	}
+
+	// 1. IsConfigured reports true even with empty GEMINI_API_KEY when agy bridge is configured.
+	if !helper.IsConfigured() {
+		t.Fatal("expected AIHelper.IsConfigured() == true when AI_PROVIDER=agy bridge is configured")
+	}
+
+	detail := &ThreadDetail{
+		Thread: &Thread{
+			ID:             "thread-99",
+			MailboxID:      "mb-1",
+			MailboxAddress: "alice@example.test",
+			Subject:        "Project Kickoff",
+		},
+		Messages: []*Message{
+			{
+				FromName:    "Bob",
+				FromAddress: "bob@example.net",
+				TextBody:    "Can we meet Tuesday at 2pm?",
+				CreatedAt:   time.Now().UTC(),
+			},
+		},
+	}
+
+	// 2. SummarizeThread routes through agy bridge with strict multi-user isolation headers.
+	ctxWithUser := auth.WithUser(context.Background(), &auth.User{ID: "user-42", Email: "alice@example.org"})
+	summary, err := helper.SummarizeThread(ctxWithUser, detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Provider != ai.ProviderAgy || summary.Summary != "Bridge summarized the thread." || len(summary.ActionItems) != 1 {
+		t.Fatalf("unexpected agy bridge summary: %+v", summary)
+	}
+	if seenAuth != "Bearer bridge-secret-tok" || seenApp != "email" || seenUser != "user-42" || seenThread != "thread-99" {
+		t.Fatalf("unexpected isolation headers: auth=%q app=%q user=%q thread=%q", seenAuth, seenApp, seenUser, seenThread)
+	}
+
+	// 3. Bridge 503 fails over automatically to Gemini REST when GeminiAPIKey is set.
+	bridgeStatus = http.StatusServiceUnavailable
+	helper.APIKey = "fallback-gemini-key"
+	helper.AIConfig.GeminiAPIKey = "fallback-gemini-key"
+	draft, provider, err := helper.DraftReply(ctxWithUser, detail, "alice@example.test", "concise", "confirm Tuesday")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if geminiHits != 1 || provider != "gemini-2.5-flash" || draft != "Sounds great, see you Tuesday!" {
+		t.Fatalf("expected automatic Gemini fallback, hits=%d provider=%q draft=%q", geminiHits, provider, draft)
 	}
 }
