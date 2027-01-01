@@ -24,6 +24,7 @@ import (
 	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/config"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/mcp"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/media"
 )
 
 type mockTransport struct {
@@ -1183,5 +1184,193 @@ func TestTelnyxWebhookLoggingAndInboxSyncFallback(t *testing.T) {
 	threadsAfter, _ := svc.store.ListThreads(ctx, ThreadListFilter{UserID: user.ID, Folder: "inbox"})
 	if len(threadsAfter) != 1 || threadsAfter[0].MessageCount != 1 {
 		t.Fatalf("expected deduplicated single message, got %+v", threadsAfter)
+	}
+}
+
+func TestCloudflareInboundWebhookAuthRoutingAndDedup(t *testing.T) {
+	ctx := context.Background()
+	cfg, err := config.Load(func(k string) (string, bool) {
+		m := map[string]string{
+			"APP_SLUG":          "email",
+			"APP_NAME":          "Email",
+			"APP_PUBLIC_ORIGIN": "http://127.0.0.1:8080",
+			"APP_SESSION_KEY":   strings.Repeat("c", 32),
+			"AUTH_DEV_LOGIN":    "1",
+		}
+		v, ok := m[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Secret not configured -> 503 Service Unavailable.
+	var unconfLogs bytes.Buffer
+	authStore0 := auth.NewMemoryStore()
+	authSvc0 := auth.NewService(cfg, authStore0, nil)
+	mcpSrv0 := mcp.NewServer(cfg, mcp.NewMemoryStore(), authSvc0, authStore0)
+	svc0 := NewService(Options{
+		EmailDomain: "example.test",
+		Store:       NewMemoryStore(),
+		AuthStore:   authStore0,
+		Logger:      slog.New(slog.NewJSONHandler(&unconfLogs, nil)),
+	})
+	mux0 := http.NewServeMux()
+	Register(mux0, authSvc0, authStore0, mcpSrv0, svc0, "", false)
+	rec503 := httptest.NewRecorder()
+	mux0.ServeHTTP(rec503, httptest.NewRequest(http.MethodPost, "/webhooks/comms/cloudflare", strings.NewReader(`{}`)))
+	if rec503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when secret unset, got %d: %s", rec503.Code, rec503.Body.String())
+	}
+	if !strings.Contains(unconfLogs.String(), "secret not configured") {
+		t.Fatalf("expected 503 log entry, got: %s", unconfLogs.String())
+	}
+
+	// 2. Configured secret + media store + mailboxes (personal, shared, catch-all).
+	const secret = "test-cf-webhook-hmac-secret-0123456789"
+	var logBuf bytes.Buffer
+	authStore := auth.NewMemoryStore()
+	authSvc := auth.NewService(cfg, authStore, nil)
+	mcpSrv := mcp.NewServer(cfg, mcp.NewMemoryStore(), authSvc, authStore)
+	mediaStore, err := media.NewStore(cfg, t.TempDir(), 25<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(Options{
+		EmailDomain:             "example.test",
+		CloudflareWebhookSecret: secret,
+		Store:                   NewMemoryStore(),
+		AuthStore:               authStore,
+		MediaStore:              mediaStore,
+		Logger:                  slog.New(slog.NewJSONHandler(&logBuf, nil)),
+	})
+	mux := http.NewServeMux()
+	Register(mux, authSvc, authStore, mcpSrv, svc, "", false)
+
+	alice, err := authStore.UpsertUser(ctx, &auth.User{
+		GoogleSub:   "sub-cf-alice",
+		Email:       "alice@example.org",
+		DisplayName: "Alice",
+		Role:        "admin",
+		Active:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceMB, err := svc.ClaimPersonalMailbox(ctx, alice, "alice", "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	catchAllMB, err := svc.CreateMailboxWithOptions(ctx, alice, CreateMailboxOptions{
+		Address:          "family",
+		DisplayName:      "Family Catch-All",
+		IsShared:         true,
+		SharedAccessMode: SharedAccessAllUsers,
+		IsCatchAll:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	postCF := func(ts string, sig string, raw []byte) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/comms/cloudflare", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		if ts != "" {
+			req.Header.Set("X-CF-Email-Timestamp", ts)
+		}
+		if sig != "" {
+			req.Header.Set("X-CF-Email-Signature", sig)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	nowTS := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+	staleTS := strconv.FormatInt(time.Now().UTC().Add(-10*time.Minute).Unix(), 10)
+
+	// 2a. Invalid signature & stale replay timestamp -> 401.
+	sampleRaw := []byte(`{"envelope_from":"sender@example.net","envelope_to":"alice@example.test","subject":"Hi"}`)
+	if rec := postCF(nowTS, "deadbeef", sampleRaw); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad signature, got %d", rec.Code)
+	}
+	staleSig := ComputeCloudflareEmailSignature(secret, staleTS, sampleRaw)
+	if rec := postCF(staleTS, staleSig, sampleRaw); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for expired replay timestamp, got %d", rec.Code)
+	}
+
+	// 2b. Valid signed Bcc/envelope_to inbound email with attachment -> routes to Alice's personal mailbox & saves attachment.
+	attBytes := []byte("hello attachment payload")
+	payload := CloudflareInboundPayload{
+		EnvelopeFrom: "sender@example.net",
+		EnvelopeTo:   "alice@example.test",
+		FromAddress:  "sender@example.net",
+		FromName:     "External Sender",
+		ToAddresses:  []string{"undisclosed-list@example.net"},
+		Subject:      "Cloudflare Inbound Test",
+		MessageID:    "<cf-msg-1@sender.example.net>",
+		TextBody:     "Plain text body via Cloudflare Email Worker.",
+		HTMLBody:     "<p>Hello <b>Alice</b></p>",
+		Attachments: []CloudflareInboundAttachment{
+			{
+				Filename:      "note.txt",
+				ContentType:   "text/plain",
+				ContentBase64: base64.StdEncoding.EncodeToString(attBytes),
+			},
+		},
+	}
+	raw1, _ := json.Marshal(payload)
+	sig1 := ComputeCloudflareEmailSignature(secret, nowTS, raw1)
+	if rec := postCF(nowTS, sig1, raw1); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid signed webhook, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	aliceThreads, err := svc.store.ListThreads(ctx, ThreadListFilter{UserID: alice.ID, MailboxID: aliceMB.ID, Folder: "inbox"})
+	if err != nil || len(aliceThreads) != 1 || aliceThreads[0].Subject != "Cloudflare Inbound Test" {
+		t.Fatalf("expected 1 thread in alice personal mailbox, got %+v err=%v", aliceThreads, err)
+	}
+	detail, err := svc.store.GetThread(ctx, aliceThreads[0].ID)
+	if err != nil || len(detail.Messages) != 1 || len(detail.Messages[0].Attachments) != 1 {
+		t.Fatalf("expected 1 message with 1 attachment, got %+v err=%v", detail, err)
+	}
+	att := detail.Messages[0].Attachments[0]
+	if att.Filename != "note.txt" || att.MediaAssetID == "" || att.ByteSize != int64(len(attBytes)) {
+		t.Fatalf("unexpected saved attachment: %+v", att)
+	}
+
+	// 2c. Duplicate delivery with same Message-ID must deduplicate cleanly.
+	if rec := postCF(nowTS, sig1, raw1); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on duplicate delivery, got %d", rec.Code)
+	}
+	detailAfterDup, _ := svc.store.GetThread(ctx, aliceThreads[0].ID)
+	if len(detailAfterDup.Messages) != 1 {
+		t.Fatalf("expected deduplication to keep 1 message, got %d", len(detailAfterDup.Messages))
+	}
+
+	// 2d. Unknown recipient falls back to shared catch-all mailbox (family@example.test).
+	unknownPayload := CloudflareInboundPayload{
+		EnvelopeFrom: "shop@example.net",
+		EnvelopeTo:   "random-alias@example.test",
+		FromAddress:  "shop@example.net",
+		ToAddresses:  []string{"random-alias@example.test"},
+		Subject:      "Order Confirmation",
+		MessageID:    "<cf-msg-2@shop.example.net>",
+		TextBody:     "Thanks for your order!",
+	}
+	raw2, _ := json.Marshal(unknownPayload)
+	sig2 := ComputeCloudflareEmailSignature(secret, nowTS, raw2)
+	if rec := postCF(nowTS, sig2, raw2); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for catch-all delivery, got %d: %s", rec.Code, rec.Body.String())
+	}
+	catchAllThreads, err := svc.store.ListThreads(ctx, ThreadListFilter{UserID: alice.ID, MailboxID: catchAllMB.ID, Folder: "inbox"})
+	if err != nil || len(catchAllThreads) != 1 || catchAllThreads[0].Subject != "Order Confirmation" {
+		t.Fatalf("expected unknown recipient to route to catch-all mailbox, got %+v err=%v", catchAllThreads, err)
+	}
+
+	// Verify structured logging captured both 401 rejections and received webhooks.
+	logs := logBuf.String()
+	if !strings.Contains(logs, "cloudflare email webhook rejected: invalid signature") ||
+		!strings.Contains(logs, "cloudflare email webhook received") {
+		t.Fatalf("expected structured cloudflare webhook logs, got:\n%s", logs)
 	}
 }

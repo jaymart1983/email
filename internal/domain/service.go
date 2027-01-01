@@ -20,34 +20,36 @@ import (
 
 // Options configures the email domain Service.
 type Options struct {
-	EmailDomain       string
-	TelnyxDomainID    string
-	InboxSyncInterval time.Duration
-	Store             Store
-	AuthStore         auth.Store
-	Transport         MailTransport
-	MediaStore        *media.Store
-	Broker            *sse.Broker
-	NotifySvc         *notify.Service
-	AI                *AIHelper
-	Logger            *slog.Logger
+	EmailDomain             string
+	TelnyxDomainID          string
+	CloudflareWebhookSecret string
+	InboxSyncInterval       time.Duration
+	Store                   Store
+	AuthStore               auth.Store
+	Transport               MailTransport
+	MediaStore              *media.Store
+	Broker                  *sse.Broker
+	NotifySvc               *notify.Service
+	AI                      *AIHelper
+	Logger                  *slog.Logger
 }
 
 // Service coordinates mailbox provisioning, inbound webhooks, outbound dispatch, Undo-Send, Snooze, rules, AI, and live notifications.
 type Service struct {
-	emailDomain       string
-	telnyxDomainID    string
-	inboxSyncInterval time.Duration
-	syncMu            sync.Mutex
-	lastInboxSync     time.Time
-	store             Store
-	authStore         auth.Store
-	transport         MailTransport
-	mediaStore        *media.Store
-	broker            *sse.Broker
-	notifySvc         *notify.Service
-	ai                *AIHelper
-	logger            *slog.Logger
+	emailDomain             string
+	telnyxDomainID          string
+	cloudflareWebhookSecret string
+	inboxSyncInterval       time.Duration
+	syncMu                  sync.Mutex
+	lastInboxSync           time.Time
+	store                   Store
+	authStore               auth.Store
+	transport               MailTransport
+	mediaStore              *media.Store
+	broker                  *sse.Broker
+	notifySvc               *notify.Service
+	ai                      *AIHelper
+	logger                  *slog.Logger
 }
 
 // NewService creates a domain email Service.
@@ -77,17 +79,18 @@ func NewService(opts Options) *Service {
 		syncInterval = 2 * time.Minute
 	}
 	return &Service{
-		emailDomain:       dom,
-		telnyxDomainID:    strings.TrimSpace(opts.TelnyxDomainID),
-		inboxSyncInterval: syncInterval,
-		store:             store,
-		authStore:         opts.AuthStore,
-		transport:         transport,
-		mediaStore:        opts.MediaStore,
-		broker:            opts.Broker,
-		notifySvc:         opts.NotifySvc,
-		ai:                ai,
-		logger:            logger,
+		emailDomain:             dom,
+		telnyxDomainID:          strings.TrimSpace(opts.TelnyxDomainID),
+		cloudflareWebhookSecret: strings.TrimSpace(opts.CloudflareWebhookSecret),
+		inboxSyncInterval:       syncInterval,
+		store:                   store,
+		authStore:               opts.AuthStore,
+		transport:               transport,
+		mediaStore:              opts.MediaStore,
+		broker:                  opts.Broker,
+		notifySvc:               opts.NotifySvc,
+		ai:                      ai,
+		logger:                  logger,
 	}
 }
 
@@ -996,6 +999,10 @@ func (s *Service) applyDeliveryEvent(ctx context.Context, env *TelnyxWebhookEnve
 }
 
 func (s *Service) ingestInboundTelnyx(ctx context.Context, env *TelnyxWebhookEnvelope) error {
+	return s.ingestInbound(ctx, env)
+}
+
+func (s *Service) ingestInbound(ctx context.Context, env *TelnyxWebhookEnvelope, extraTargetAddrs ...string) error {
 	p := env.Data.Payload
 	fromEmail := strings.ToLower(strings.TrimSpace(p.From.Email))
 	fromName := strings.TrimSpace(p.From.Name)
@@ -1013,9 +1020,19 @@ func (s *Service) ingestInboundTelnyx(ctx context.Context, env *TelnyxWebhookEnv
 		}
 	}
 
-	// Resolve target mailbox(es) from To/Cc; fall back to catch-all mailbox.
+	// Resolve target mailbox(es) from envelope recipients (extraTargetAddrs) and To/Cc; fall back to catch-all mailbox.
 	var targetMailboxes []*Mailbox
 	seenMB := make(map[string]bool)
+	for _, rawAddr := range extraTargetAddrs {
+		addr := strings.ToLower(strings.TrimSpace(rawAddr))
+		if addr == "" {
+			continue
+		}
+		if mb, err := s.store.GetMailboxByAddress(ctx, addr); err == nil && !seenMB[mb.ID] {
+			seenMB[mb.ID] = true
+			targetMailboxes = append(targetMailboxes, mb)
+		}
+	}
 	for _, rcpt := range append(append([]Address{}, toList...), ccList...) {
 		if mb, err := s.store.GetMailboxByAddress(ctx, rcpt.Email); err == nil && !seenMB[mb.ID] {
 			seenMB[mb.ID] = true
