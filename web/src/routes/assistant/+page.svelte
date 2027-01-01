@@ -1,8 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { ProfileMenu, type MeResponse, type SessionUser } from '@mwap/ui';
+  import { AiChatComposer, ProfileMenu, type AiComposerModel, type MeResponse, type SessionUser } from '@mwap/ui';
   import { apiFetch } from '$lib/api';
   import SignInView from '$lib/components/SignInView.svelte';
+
+  const AI_MODELS: AiComposerModel[] = [
+    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', description: 'Fast email drafting & triage' }
+  ];
 
   interface AiThread {
     id: string;
@@ -25,6 +29,8 @@
   let activeId = $state('');
   let messages = $state<AiMessage[]>([]);
   let prompt = $state('');
+  let composerAttachments = $state<File[]>([]);
+  let selectedModel = $state('gemini-2.5-flash');
   let sending = $state(false);
 
   async function init() {
@@ -67,17 +73,20 @@
     messages = res.messages || [];
   }
 
-  async function sendTurn(e: SubmitEvent) {
-    e.preventDefault();
-    if (!prompt.trim()) return;
+  async function sendTurn({ text, attachments }: { text: string; attachments: File[]; model: string }) {
+    const trimmed = text.trim();
+    if (!trimmed && attachments.length === 0) return;
     if (!activeId) await createThread();
     sending = true;
-    const text = prompt.trim();
-    prompt = '';
     try {
+      let content = trimmed;
+      if (attachments.length > 0) {
+        const names = attachments.map((f) => f.name).join(', ');
+        content = content ? `${content}\n\n[Attached: ${names}]` : `[Attached: ${names}]`;
+      }
       await apiFetch(`/api/threads/${activeId}/messages`, {
         method: 'POST',
-        body: JSON.stringify({ content: text })
+        body: JSON.stringify({ content })
       });
       await openThread(activeId);
     } finally {
@@ -128,12 +137,16 @@
             {/each}
           {/if}
         </div>
-        <form class="ai-input-row" onsubmit={sendTurn}>
-          <input class="input" type="text" bind:value={prompt} placeholder="Draft a polite reply declining…" />
-          <button type="submit" class="btn btn-primary" disabled={sending || !prompt.trim()}>
-            {sending ? 'Thinking…' : 'Send'}
-          </button>
-        </form>
+        <AiChatComposer
+          bind:value={prompt}
+          bind:attachments={composerAttachments}
+          placeholder="Draft a polite reply declining…"
+          loading={sending}
+          models={AI_MODELS}
+          bind:selectedModel
+          ariaLabel="Message Email AI Assistant"
+          onSend={sendTurn}
+        />
       </main>
     </div>
   </div>
@@ -186,10 +199,6 @@
     max-width: 82%;
   }
   .bubble p { margin: 4px 0 0; white-space: pre-wrap; }
-  .ai-input-row {
-    display: flex;
-    gap: 8px;
-  }
   .muted { color: var(--text-muted); }
   @media (max-width: 780px) {
     .ai-grid { grid-template-columns: 1fr; }
