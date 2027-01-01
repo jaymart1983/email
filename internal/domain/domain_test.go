@@ -1374,3 +1374,195 @@ func TestCloudflareInboundWebhookAuthRoutingAndDedup(t *testing.T) {
 		t.Fatalf("expected structured cloudflare webhook logs, got:\n%s", logs)
 	}
 }
+
+func TestAdminCatchAllRoutingDefaultCustomAndDisabled(t *testing.T) {
+	ctx := context.Background()
+	const secret = "test-cf-catchall-secret-0123456789"
+	cfg, err := config.Load(func(k string) (string, bool) {
+		m := map[string]string{
+			"APP_SLUG":             "email",
+			"APP_NAME":             "Email",
+			"APP_PUBLIC_ORIGIN":    "https://email.example.test",
+			"APP_SESSION_KEY":      strings.Repeat("q", 32),
+			"GOOGLE_CLIENT_ID":     "test-client-id",
+			"GOOGLE_CLIENT_SECRET": "test-client-secret",
+			"AUTH_ALLOWED_EMAILS":  "alice@example.org,bob@example.org",
+			"AUTH_ADMIN_EMAILS":    "alice@example.org",
+		}
+		v, ok := m[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authStore := auth.NewMemoryStore()
+	authSvc := auth.NewService(cfg, authStore, nil)
+	mcpSrv := mcp.NewServer(cfg, mcp.NewMemoryStore(), authSvc, authStore)
+	svc := NewService(Options{
+		EmailDomain:             "example.test",
+		CloudflareWebhookSecret: secret,
+		Store:                   NewMemoryStore(),
+		AuthStore:               authStore,
+		Transport:               &mockTransport{},
+	})
+	mux := http.NewServeMux()
+	authSvc.RegisterRoutes(mux)
+	mcpSrv.RegisterRoutes(mux)
+	Register(mux, authSvc, authStore, mcpSrv, svc, "", false)
+
+	trustedIssuer := "https://hub.example.test"
+	signer, err := auth.NewSSOSigner(trustedIssuer, []byte(strings.Repeat("r", 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksSrv := httptest.NewServer(http.HandlerFunc(signer.HandleJWKS))
+	defer jwksSrv.Close()
+	verifier := auth.NewSSOVerifier(cfg.PublicOrigin, []string{trustedIssuer}, auth.NewMemoryJTIStore(), jwksSrv.Client())
+	verifier.SetIssuerJWKSURL(trustedIssuer, jwksSrv.URL)
+	authSvc.SetSSOVerifier(verifier)
+
+	loginAs := func(sub, email, name string) (*http.Cookie, *auth.User) {
+		t.Helper()
+		tok, err := signer.MintHandoffToken(cfg.PublicOrigin, sub, email, name, 30*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/auth/sso/handoff?token="+url.QueryEscape(tok), nil))
+		var cookie *http.Cookie
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == cfg.SessionCookieName() {
+				cookie = c
+				break
+			}
+		}
+		u, err := authStore.GetUserByEmail(ctx, email)
+		if err != nil || cookie == nil {
+			t.Fatalf("login failed for %s: err=%v", email, err)
+		}
+		return cookie, u
+	}
+
+	doJSON := func(cookie *http.Cookie, method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	sendCF := func(envelopeTo, subject, msgID string) *httptest.ResponseRecorder {
+		t.Helper()
+		raw, _ := json.Marshal(CloudflareInboundPayload{
+			EnvelopeFrom: "sender@example.net",
+			EnvelopeTo:   envelopeTo,
+			FromAddress:  "sender@example.net",
+			ToAddresses:  []string{envelopeTo},
+			Subject:      subject,
+			MessageID:    msgID,
+			TextBody:     "Hello " + subject,
+		})
+		ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+		sig := ComputeCloudflareEmailSignature(secret, ts, raw)
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/comms/cloudflare", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CF-Email-Timestamp", ts)
+		req.Header.Set("X-CF-Email-Signature", sig)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	aliceCookie, alice := loginAs("sub-ca-alice", "alice@example.org", "Alice")
+	bobCookie, bob := loginAs("sub-ca-bob", "bob@example.org", "Bob")
+	aliceMB, err := svc.ClaimPersonalMailbox(ctx, alice, "alice", "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ClaimPersonalMailbox(ctx, bob, "bob", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Non-admin Bob gets 403 on GET/PUT /api/mail/admin/catch-all.
+	if rec := doJSON(bobCookie, http.MethodGet, "/api/mail/admin/catch-all", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin GET catch-all, got %d", rec.Code)
+	}
+	if rec := doJSON(bobCookie, http.MethodPut, "/api/mail/admin/catch-all", `{"enabled":false}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin PUT catch-all, got %d", rec.Code)
+	}
+
+	// 2. Default state: enabled=true, effective_address=catch-all@example.test; unmatched inbound auto-creates & routes to catch-all@example.test.
+	getDefault := doJSON(aliceCookie, http.MethodGet, "/api/mail/admin/catch-all", "")
+	var caCfg CatchAllSettings
+	if getDefault.Code != http.StatusOK || json.Unmarshal(getDefault.Body.Bytes(), &caCfg) != nil || !caCfg.Enabled || caCfg.EffectiveAddress != "catch-all@example.test" {
+		t.Fatalf("unexpected default catch-all settings: %d %s", getDefault.Code, getDefault.Body.String())
+	}
+
+	if rec := sendCF("unmatched-1@example.test", "Default Catch-All Mail", "<ca-1@sender.test>"); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for unmatched inbound, got %d: %s", rec.Code, rec.Body.String())
+	}
+	defaultMB, err := svc.store.GetMailboxByAddress(ctx, "catch-all@example.test")
+	if err != nil || !defaultMB.IsShared || !defaultMB.IsCatchAll {
+		t.Fatalf("expected auto-created shared catch-all@example.test mailbox, got %+v err=%v", defaultMB, err)
+	}
+	caThreads, _ := svc.store.ListThreads(ctx, ThreadListFilter{UserID: bob.ID, MailboxID: defaultMB.ID, Folder: "inbox"})
+	if len(caThreads) != 1 || caThreads[0].Subject != "Default Catch-All Mail" {
+		t.Fatalf("expected unmatched mail in catch-all@example.test, got %+v", caThreads)
+	}
+
+	// 3. Admin configures custom alias info@example.test -> auto-creates shared mailbox & routes unmatched mail there.
+	updCustom := doJSON(aliceCookie, http.MethodPut, "/api/mail/admin/catch-all", `{"enabled":true,"address":"info"}`)
+	if updCustom.Code != http.StatusOK || json.Unmarshal(updCustom.Body.Bytes(), &caCfg) != nil || !caCfg.Enabled || caCfg.EffectiveAddress != "info@example.test" {
+		t.Fatalf("failed setting custom catch-all info@: %d %s", updCustom.Code, updCustom.Body.String())
+	}
+	if rec := sendCF("unmatched-2@example.test", "Info Catch-All Mail", "<ca-2@sender.test>"); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for custom catch-all inbound, got %d", rec.Code)
+	}
+	infoMB, err := svc.store.GetMailboxByAddress(ctx, "info@example.test")
+	if err != nil || !infoMB.IsCatchAll {
+		t.Fatalf("expected info@example.test to exist and be catch-all, got %+v err=%v", infoMB, err)
+	}
+	infoThreads, _ := svc.store.ListThreads(ctx, ThreadListFilter{UserID: alice.ID, MailboxID: infoMB.ID, Folder: "inbox"})
+	if len(infoThreads) != 1 || infoThreads[0].Subject != "Info Catch-All Mail" {
+		t.Fatalf("expected unmatched mail in info@example.test, got %+v", infoThreads)
+	}
+
+	// 4. Admin points catch-all to an existing personal mailbox (alice@example.test) -> routes there cleanly.
+	updPersonal := doJSON(aliceCookie, http.MethodPut, "/api/mail/admin/catch-all", `{"enabled":true,"mailbox_id":"`+aliceMB.ID+`"}`)
+	if updPersonal.Code != http.StatusOK || json.Unmarshal(updPersonal.Body.Bytes(), &caCfg) != nil || caCfg.MailboxID != aliceMB.ID || caCfg.EffectiveAddress != "alice@example.test" {
+		t.Fatalf("failed setting personal catch-all target: %d %s", updPersonal.Code, updPersonal.Body.String())
+	}
+	if rec := sendCF("unmatched-3@example.test", "Personal Catch-All Mail", "<ca-3@sender.test>"); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for personal catch-all inbound, got %d", rec.Code)
+	}
+	aliceThreads, _ := svc.store.ListThreads(ctx, ThreadListFilter{UserID: alice.ID, MailboxID: aliceMB.ID, Folder: "inbox"})
+	if len(aliceThreads) != 1 || aliceThreads[0].Subject != "Personal Catch-All Mail" {
+		t.Fatalf("expected unmatched mail in alice@example.test, got %+v", aliceThreads)
+	}
+
+	// 5. Admin disables catch-all -> unmatched mail is skipped (not stored anywhere), while matched alice@example.test still delivers.
+	updOff := doJSON(aliceCookie, http.MethodPut, "/api/mail/admin/catch-all", `{"enabled":false}`)
+	if updOff.Code != http.StatusOK || json.Unmarshal(updOff.Body.Bytes(), &caCfg) != nil || caCfg.Enabled || caCfg.EffectiveAddress != "" {
+		t.Fatalf("failed disabling catch-all: %d %s", updOff.Code, updOff.Body.String())
+	}
+	if rec := sendCF("unmatched-4@example.test", "Should Be Ignored", "<ca-4@sender.test>"); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 even when unmatched mail skipped, got %d", rec.Code)
+	}
+	aliceAfterSkip, _ := svc.store.ListThreads(ctx, ThreadListFilter{UserID: alice.ID, Folder: "all"})
+	for _, th := range aliceAfterSkip {
+		if th.Subject == "Should Be Ignored" {
+			t.Fatalf("expected disabled catch-all to skip unmatched email, but found thread %+v", th)
+		}
+	}
+	if rec := sendCF("alice@example.test", "Direct Matched Mail", "<ca-5@sender.test>"); rec.Code != http.StatusOK {
+		t.Fatalf("expected direct matched email to succeed when catch-all disabled, got %d", rec.Code)
+	}
+	aliceDirect, _ := svc.store.ListThreads(ctx, ThreadListFilter{UserID: alice.ID, MailboxID: aliceMB.ID, Folder: "inbox"})
+	if len(aliceDirect) != 2 {
+		t.Fatalf("expected direct matched email in alice@example.test (total 2 threads), got %d", len(aliceDirect))
+	}
+}

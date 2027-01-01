@@ -5,6 +5,7 @@
   import type {
     AdminMailboxesResponse,
     BootstrapResponse,
+    CatchAllSettings,
     DirectoryUser,
     FilterRule,
     Label,
@@ -28,9 +29,19 @@
   let rules = $state<FilterRule[]>([]);
   let statusMsg = $state('');
 
-  // Admin mailboxes & directory state
+  // Admin mailboxes, directory & catch-all routing state
   let adminMailboxes = $state<Mailbox[]>([]);
   let directoryUsers = $state<DirectoryUser[]>([]);
+  let catchAllSettings = $state<CatchAllSettings>({
+    enabled: true,
+    mailbox_id: '',
+    address: '',
+    effective_address: ''
+  });
+  let catchAllEnabled = $state(true);
+  let catchAllMailboxId = $state('');
+  let catchAllCustomAlias = $state('');
+  let savingCatchAll = $state(false);
 
   // New personal alias form
   let newAddr = $state('');
@@ -129,6 +140,24 @@
       if (adminData) {
         adminMailboxes = adminData.mailboxes || [];
         directoryUsers = adminData.users || [];
+        if (adminData.catch_all) {
+          catchAllSettings = adminData.catch_all;
+          catchAllEnabled = adminData.catch_all.enabled;
+          catchAllMailboxId = adminData.catch_all.mailbox_id || '';
+          catchAllCustomAlias = adminData.catch_all.mailbox_id
+            ? ''
+            : (adminData.catch_all.address || adminData.catch_all.effective_address || `catch-all@${emailDomain}`).split('@')[0];
+        } else {
+          catchAllSettings = {
+            enabled: true,
+            mailbox_id: '',
+            address: '',
+            effective_address: `catch-all@${emailDomain}`
+          };
+          catchAllEnabled = true;
+          catchAllMailboxId = '';
+          catchAllCustomAlias = 'catch-all';
+        }
         const nextMembers: Record<string, Record<string, 'read' | 'send' | 'manage'>> = {};
         const nextOwner: Record<string, string> = {};
         const nextEmail: Record<string, string> = {};
@@ -332,6 +361,32 @@
     }
   }
 
+  async function saveCatchAllRouting(e: SubmitEvent) {
+    e.preventDefault();
+    statusMsg = '';
+    savingCatchAll = true;
+    try {
+      const payload = {
+        enabled: catchAllEnabled,
+        mailbox_id: catchAllEnabled ? catchAllMailboxId : '',
+        address: catchAllEnabled && !catchAllMailboxId ? catchAllCustomAlias.trim() : ''
+      };
+      const updated = await apiFetch<CatchAllSettings>('/api/mail/admin/catch-all', {
+        method: 'PUT',
+        body: JSON.stringify(payload)
+      });
+      catchAllSettings = updated;
+      statusMsg = updated.enabled
+        ? `Catch-all routing active → ${updated.effective_address}`
+        : 'Catch-all routing disabled (unmatched domain mail will be skipped).';
+      await loadAll();
+    } catch (err) {
+      statusMsg = err instanceof Error ? err.message : 'Failed to save catch-all routing';
+    } finally {
+      savingCatchAll = false;
+    }
+  }
+
   async function deleteMailbox(id: string) {
     statusMsg = '';
     try {
@@ -523,7 +578,70 @@
 
       {#if user.role === 'admin'}
         <section id="shared-mailboxes" class="card admin-wide">
-          <h2>Admin: Shared Mailboxes & Household Permissions</h2>
+          <h2>Admin: Catch-All Routing, Shared Mailboxes &amp; Household Permissions</h2>
+
+          <form class="catch-all-box" onsubmit={saveCatchAllRouting}>
+            <div class="mb-top">
+              <strong>Catch-All Routing (@{emailDomain})</strong>
+              {#if catchAllSettings.enabled}
+                <span class="pill ok">Active → {catchAllSettings.effective_address || `catch-all@${emailDomain}`}</span>
+              {:else}
+                <span class="pill warn">Disabled</span>
+              {/if}
+            </div>
+            <p class="muted small">
+              Controls where inbound mail sent to an unmatched <code>@{emailDomain}</code> address is delivered (default: <code>catch-all@{emailDomain}</code>).
+            </p>
+            <div class="check-row">
+              <label>
+                <input type="checkbox" bind:checked={catchAllEnabled} />
+                Enable catch-all routing for unmatched domain addresses
+              </label>
+            </div>
+            {#if catchAllEnabled}
+              <div class="row-2">
+                <select
+                  class="input"
+                  aria-label="Catch-all target mailbox"
+                  bind:value={catchAllMailboxId}
+                  onchange={() => {
+                    if (catchAllMailboxId) catchAllCustomAlias = '';
+                  }}
+                >
+                  <option value="">— Use default or custom alias below —</option>
+                  {#if adminSharedMailboxes.length > 0}
+                    <optgroup label="Shared Mailboxes">
+                      {#each adminSharedMailboxes as mb (mb.id)}
+                        <option value={mb.id}>{mb.address} (Shared)</option>
+                      {/each}
+                    </optgroup>
+                  {/if}
+                  {#if adminPersonalMailboxes.length > 0}
+                    <optgroup label="Personal Mailboxes">
+                      {#each adminPersonalMailboxes as mb (mb.id)}
+                        <option value={mb.id}>{mb.address} ({mb.owner_name || mb.owner_email || 'Personal'})</option>
+                      {/each}
+                    </optgroup>
+                  {/if}
+                </select>
+                <input
+                  class="input"
+                  type="text"
+                  aria-label="Custom catch-all alias"
+                  bind:value={catchAllCustomAlias}
+                  disabled={Boolean(catchAllMailboxId)}
+                  placeholder={`catch-all (or info) @${emailDomain}`}
+                />
+              </div>
+            {/if}
+            <div class="mb-actions">
+              <button type="submit" class="btn btn-primary" disabled={savingCatchAll}>
+                {savingCatchAll ? 'Saving…' : 'Save Catch-All Routing'}
+              </button>
+            </div>
+          </form>
+
+          <h3>Shared Mailboxes</h3>
           <p class="muted">
             Create shared household addresses (e.g. <code>family@{emailDomain}</code>, <code>bills@{emailDomain}</code>) with
             <strong>All Users (Default View)</strong> or <strong>Specific Users Only</strong> permissions.
@@ -1012,6 +1130,16 @@
   }
   .admin-wide {
     grid-column: 1 / -1;
+  }
+  .catch-all-box {
+    padding: 14px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 16px;
   }
   .access-mode-box {
     padding: 10px 12px;

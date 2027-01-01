@@ -183,11 +183,50 @@ func (s *Service) RegisterHTTPRoutes(mux *http.ServeMux, authSvc *auth.Service, 
 			writeErr(w, err)
 			return
 		}
+		catchAll, _ := s.GetCatchAllSettings(r.Context())
 		writeJSON(w, http.StatusOK, map[string]any{
 			"mailboxes":    nonNilSlice(mailboxes),
 			"users":        nonNilSlice(users),
+			"catch_all":    catchAll,
 			"email_domain": s.emailDomain,
 		})
+	})))
+
+	mux.Handle("GET /api/mail/admin/catch-all", req(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, _ := auth.UserFromContext(r.Context())
+		if u.Role != "admin" {
+			writeErr(w, ErrForbidden)
+			return
+		}
+		cfg, err := s.GetCatchAllSettings(r.Context())
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, cfg)
+	})))
+
+	mux.Handle("PUT /api/mail/admin/catch-all", req(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, _ := auth.UserFromContext(r.Context())
+		if u.Role != "admin" {
+			writeErr(w, ErrForbidden)
+			return
+		}
+		var body struct {
+			Enabled   bool   `json:"enabled"`
+			MailboxID string `json:"mailbox_id"`
+			Address   string `json:"address"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		updated, err := s.UpdateCatchAllSettings(r.Context(), u, body.Enabled, body.MailboxID, body.Address)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
 	})))
 
 	mux.Handle("DELETE /api/mail/mailboxes/{id}", req(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -58,9 +58,18 @@ export interface AliasCheckResponse {
   reason?: string;
 }
 
+export interface CatchAllSettings {
+  enabled: boolean;
+  mailbox_id?: string;
+  address: string;
+  effective_address: string;
+  updated_at?: string;
+}
+
 export interface AdminMailboxesResponse {
   mailboxes: Mailbox[];
   users: DirectoryUser[];
+  catch_all?: CatchAllSettings;
   email_domain: string;
 }
 
